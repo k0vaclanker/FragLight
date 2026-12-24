@@ -112,10 +112,22 @@ mod tests {
     fn missing_or_empty_preset_is_parity_default() {
         assert_eq!(parse_effects(None), PresetEffects::default());
         assert_eq!(parse_effects(Some(&json!(null))), PresetEffects::default());
-        assert_eq!(parse_effects(Some(&json!("pov-only"))), PresetEffects::default());
-        assert_eq!(parse_effects(Some(&json!({"id": "pov-only", "effects": {}}))), PresetEffects::default());
-        assert_eq!(parse_effects(Some(&json!({"id": "x"}))), PresetEffects::default());
-        assert_eq!(parse_effects(Some(&json!({"effects": []}))), PresetEffects::default());
+        assert_eq!(
+            parse_effects(Some(&json!("pov-only"))),
+            PresetEffects::default()
+        );
+        assert_eq!(
+            parse_effects(Some(&json!({"id": "pov-only", "effects": {}}))),
+            PresetEffects::default()
+        );
+        assert_eq!(
+            parse_effects(Some(&json!({"id": "x"}))),
+            PresetEffects::default()
+        );
+        assert_eq!(
+            parse_effects(Some(&json!({"effects": []}))),
+            PresetEffects::default()
+        );
     }
 
     #[test]
@@ -142,23 +154,26 @@ mod tests {
             },
             "camera": { "mode": "orbit" }
         })));
-        assert_eq!(parsed, PresetEffects {
-            slowmo: Some(true),
-            damage: Some(true),
-            xray: Some(true),
-            hud: Some("killfeed".into()),
-            keys: Some(true),
-            cam_victim: Some(true),
-            replay_mark: Some(true),
-            replay_voice: Some(true),
-            voice_tail: Some(true),
-            kill_flash: Some(true),
-            flash_color: Some("gold".into()),
-            hs_zoom: Some(true),
-            edit_fx: Some(true),
-            voice: Some("team".into()),
-            fov: Some(120),
-        });
+        assert_eq!(
+            parsed,
+            PresetEffects {
+                slowmo: Some(true),
+                damage: Some(true),
+                xray: Some(true),
+                hud: Some("killfeed".into()),
+                keys: Some(true),
+                cam_victim: Some(true),
+                replay_mark: Some(true),
+                replay_voice: Some(true),
+                voice_tail: Some(true),
+                kill_flash: Some(true),
+                flash_color: Some("gold".into()),
+                hs_zoom: Some(true),
+                edit_fx: Some(true),
+                voice: Some("team".into()),
+                fov: Some(120),
+            }
+        );
     }
 
     #[test]
@@ -185,23 +200,41 @@ mod tests {
                 "camera": {"mode": "orbit"}
             }
         })));
-        assert_eq!(parsed, PresetEffects {
-            xray: Some(true),
-            replay_mark: Some(true),
-            voice_tail: Some(false),
-            kill_flash: Some(false),
-            hs_zoom: Some(true),
-            ..PresetEffects::default()
-        });
+        assert_eq!(
+            parsed,
+            PresetEffects {
+                xray: Some(true),
+                replay_mark: Some(true),
+                voice_tail: Some(false),
+                kill_flash: Some(false),
+                hs_zoom: Some(true),
+                ..PresetEffects::default()
+            }
+        );
     }
 
     #[test]
     fn fov_must_be_integer_60_to_120() {
         for good in [60u64, 90, 120] {
-            assert_eq!(parse_effects(Some(&json!({"effects": {"fov": good}}))).fov, Some(good as u32));
+            assert_eq!(
+                parse_effects(Some(&json!({"effects": {"fov": good}}))).fov,
+                Some(good as u32)
+            );
         }
-        for bad in [json!(59), json!(121), json!(0), json!(-90), json!(90.5), json!(90.0), json!("90")] {
-            assert_eq!(parse_effects(Some(&json!({"effects": {"fov": &bad}}))).fov, None, "{bad}");
+        for bad in [
+            json!(59),
+            json!(121),
+            json!(0),
+            json!(-90),
+            json!(90.5),
+            json!(90.0),
+            json!("90"),
+        ] {
+            assert_eq!(
+                parse_effects(Some(&json!({"effects": {"fov": &bad}}))).fov,
+                None,
+                "{bad}"
+            );
         }
     }
 }

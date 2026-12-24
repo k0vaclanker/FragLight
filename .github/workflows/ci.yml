@@ -1,0 +1,132 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: 1.100.1
+
+jobs:
+  format:
+    name: Format (sidecar)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install pinned Rust toolchain with rustfmt
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+      # The legacy app/core code predates rustfmt (cargo fmt --all -- --check reports
+      # thousands of pre-existing diffs across ~112 files), so formatting is enforced
+      # on the new sidecar package to avoid a repo-wide reformat conflicting with main.
+      - name: Check formatting
+        run: cargo fmt -p fraglight-engine -- --check
+
+  windows:
+    name: Clippy, tests and sidecar build (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install pinned Rust toolchain with clippy
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+      # The workspace (core + app) is Windows-only: core has unconditional windows_sys
+      # imports and the app has Windows-only build/runtime dependencies, so it cannot
+      # be compiled or tested on ubuntu-latest.
+      # Legacy core/app code has many pre-existing clippy warnings (111+ in core);
+      # enforcing -D warnings there would require a large unrelated refactor. Clippy
+      # is strict on the new sidecar package; core/app are still built and tested below.
+      - name: Clippy (sidecar)
+        run: cargo clippy -p fraglight-engine --all-targets --no-deps -- -D warnings
+      - name: Test
+        run: cargo test --workspace --exclude source2-demo
+      - name: Build release sidecar
+        run: cargo build --release -p fraglight-engine
+      - name: Smoke test sidecar stdio protocol
+        shell: bash
+        run: |
+          node <<'NODE'
+          const { spawnSync } = require('child_process');
+          const path = require('path');
+          const exe = path.join('target', 'release', 'fraglight-engine.exe');
+          const requests = [
+            { id: 1, method: 'hello', params: {} },
+            null, // raw invalid JSON line, filled in below
+            { id: 2, method: 'no.such.method', params: {} },
+            { id: 3, method: 'record.start', params: {} },
+            { id: 4, method: 'record.cancel', params: { runId: 'missing-run' } },
+            { id: 5, method: 'shutdown', params: {} }
+          ];
+          const input =
+            requests.map(r => (r === null ? '{not valid json' : JSON.stringify(r))).join('\n') + '\n';
+          const run = spawnSync(exe, [], { input, encoding: 'utf8', timeout: 15000 });
+          if (run.error) throw run.error;
+          if (run.status !== 0) {
+            throw new Error(`sidecar exited with ${run.status}: ${run.stderr}`);
+          }
+          const lines = run.stdout.trim().split(/\r?\n/).filter(Boolean);
+          const messages = lines.map((line, i) => {
+            try {
+              return JSON.parse(line);
+            } catch (e) {
+              throw new Error(`stdout line ${i + 1} is not valid JSON: ${line}`);
+            }
+          });
+          const byId = id => messages.find(m => m.id === id);
+          const invalidJson = messages.find(m => m.ok === false && m.error?.code === 'invalid_json');
+          const hello = byId(1);
+          if (!hello?.ok || hello.result?.protocol !== 1 || hello.result?.engine !== 'fraglight-sidecar') {
+            throw new Error(`unexpected hello response: ${JSON.stringify(hello)}`);
+          }
+          if (!Array.isArray(hello.result.features) || !hello.result.features.includes('record')) {
+            throw new Error(`hello response missing features: ${JSON.stringify(hello)}`);
+          }
+          if (!invalidJson) throw new Error(`missing invalid_json response: ${JSON.stringify(messages)}`);
+          const unknown = byId(2);
+          if (unknown?.ok !== false || unknown.error?.code !== 'unknown_method') {
+            throw new Error(`unexpected unknown method response: ${JSON.stringify(unknown)}`);
+          }
+          const invalidStart = byId(3);
+          if (invalidStart?.ok !== false || invalidStart.error?.code !== 'invalid_request') {
+            throw new Error(`unexpected invalid record.start response: ${JSON.stringify(invalidStart)}`);
+          }
+          const cancel = byId(4);
+          if (cancel?.ok !== true || cancel.result?.cancelled !== false) {
+            throw new Error(`unexpected record.cancel response: ${JSON.stringify(cancel)}`);
+          }
+          const shutdown = byId(5);
+          if (shutdown?.ok !== true) {
+            throw new Error(`unexpected shutdown response: ${JSON.stringify(shutdown)}`);
+          }
+          if (messages.length !== 6) {
+            throw new Error(`expected 6 protocol lines, got ${messages.length}: ${run.stdout}`);
+          }
+          console.log('sidecar protocol smoke test passed:', messages.map(m => m.ok === true ? `ok` : m.error.code).join(', '));
+          NODE
+      - name: Upload sidecar binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fraglight-engine-windows-x64
+          path: target/release/fraglight-engine.exe
+          if-no-files-found: error
+          retention-days: 14

@@ -1,7 +1,7 @@
 //! Protocol v1 helpers: newline-delimited JSON requests/responses/events.
 //! Stdout is protocol-only; logs/diagnostics belong on stderr.
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const ENGINE_NAME: &str = "fraglight-sidecar";
@@ -52,10 +52,13 @@ pub fn normalize_progress(progress: f32) -> f64 {
 }
 
 pub fn progress_event(run_id: &str, progress: f32) -> Value {
-    event("record.progress", json!({
-        "runId": run_id,
-        "progress": normalize_progress(progress),
-    }))
+    event(
+        "record.progress",
+        json!({
+            "runId": run_id,
+            "progress": normalize_progress(progress),
+        }),
+    )
 }
 
 pub fn log_event(run_id: &str, message: &str) -> Value {
@@ -63,27 +66,39 @@ pub fn log_event(run_id: &str, message: &str) -> Value {
 }
 
 pub fn warning_event(run_id: &str, message: &str) -> Value {
-    event("record.warning", json!({ "runId": run_id, "message": message }))
+    event(
+        "record.warning",
+        json!({ "runId": run_id, "message": message }),
+    )
 }
 
 pub fn cancelled_event(run_id: &str, message: &str) -> Value {
-    event("record.cancelled", json!({ "runId": run_id, "message": message }))
+    event(
+        "record.cancelled",
+        json!({ "runId": run_id, "message": message }),
+    )
 }
 
 pub fn error_event(run_id: &str, message: &str, cancelled: bool) -> Value {
-    event("record.error", json!({
-        "runId": run_id,
-        "message": message,
-        "cancelled": cancelled,
-    }))
+    event(
+        "record.error",
+        json!({
+            "runId": run_id,
+            "message": message,
+            "cancelled": cancelled,
+        }),
+    )
 }
 
 pub fn done_event(run_id: &str, clips: Vec<Value>, warnings: Vec<String>) -> Value {
-    event("record.done", json!({
-        "runId": run_id,
-        "clips": clips,
-        "warnings": warnings,
-    }))
+    event(
+        "record.done",
+        json!({
+            "runId": run_id,
+            "clips": clips,
+            "warnings": warnings,
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -105,7 +120,10 @@ mod tests {
         let okv = ok(&id, json!({"runId": "r1"}));
         assert_eq!(okv, json!({"id": 7, "ok": true, "result": {"runId": "r1"}}));
         let errv = err(&id, "bad", "nope");
-        assert_eq!(errv, json!({"id": 7, "ok": false, "error": {"code": "bad", "message": "nope"}}));
+        assert_eq!(
+            errv,
+            json!({"id": 7, "ok": false, "error": {"code": "bad", "message": "nope"}})
+        );
     }
 
     #[test]
@@ -131,7 +149,11 @@ mod tests {
         let e = error_event("r1", "boom", false);
         assert_eq!(e["event"], "record.error");
         assert_eq!(e["params"]["cancelled"], false);
-        let d = done_event("r1", vec![json!({"jobId": "j", "clipId": "c", "index": 0, "file": "/x/part_00.mp4"})], vec![]);
+        let d = done_event(
+            "r1",
+            vec![json!({"jobId": "j", "clipId": "c", "index": 0, "file": "/x/part_00.mp4"})],
+            vec![],
+        );
         assert_eq!(d["event"], "record.done");
         assert_eq!(d["params"]["clips"][0]["file"], "/x/part_00.mp4");
         assert_eq!(d["params"]["warnings"], json!([]));

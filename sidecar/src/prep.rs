@@ -4,11 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use crate::request::{
-    self, ClipRef, RecordingRequest,
-};
+use crate::request::{self, ClipRef, RecordingRequest};
 
 #[derive(Debug, Default)]
 pub struct TempCleanup {
@@ -86,14 +84,21 @@ pub fn prepare_run(req: &RecordingRequest) -> Result<PreparedRun, String> {
     }
 }
 
-fn prepare_run_inner(req: &RecordingRequest, temp: &mut TempCleanup) -> Result<PreparedRun, String> {
+fn prepare_run_inner(
+    req: &RecordingRequest,
+    temp: &mut TempCleanup,
+) -> Result<PreparedRun, String> {
     request::validate_request(req)?;
 
     let hlae_exe = PathBuf::from(req.hlae.exe.trim());
     let hlae_dir = PathBuf::from(req.hlae.dir.trim());
     let ffmpeg = PathBuf::from(req.ffmpeg.path.trim());
     let cs2_root = PathBuf::from(req.cs2.dir.trim());
-    let cs2_exe = cs2_root.join("game").join("bin").join("win64").join("cs2.exe");
+    let cs2_exe = cs2_root
+        .join("game")
+        .join("bin")
+        .join("win64")
+        .join("cs2.exe");
     let csgo_dir = request::csgo_dir(req);
 
     require_file("HLAE.exe", &hlae_exe)?;
@@ -199,7 +204,9 @@ fn clip_mut(job: &mut Value, idx: usize) -> Option<&mut Value> {
 }
 
 fn set_clip_fx(clip: &mut Value, key: &str, value: Value) {
-    let Some(obj) = clip.as_object_mut() else { return };
+    let Some(obj) = clip.as_object_mut() else {
+        return;
+    };
     let fx = obj.entry("fx".to_string()).or_insert_with(|| json!({}));
     if !fx.is_object() {
         *fx = json!({});
@@ -280,7 +287,13 @@ fn prepare_hud_frames(req: &RecordingRequest, job: &mut Value, warnings: &mut Ve
         if needing.is_empty() {
             continue;
         }
-        let steamid = rj.player.steamid.as_deref().unwrap_or("").trim().to_string();
+        let steamid = rj
+            .player
+            .steamid
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_string();
         let mut failure: Option<String> = None;
         let mut states: Vec<Value> = Vec::new();
         if steamid.is_empty() {
@@ -377,20 +390,36 @@ pub fn configure_core_helpers(req: &RecordingRequest) -> Vec<String> {
     let mut node_exe: Option<PathBuf> = None;
     let mut parser_dir: Option<PathBuf> = None;
     if let Some(node) = &req.node {
-        if let Some(p) = node.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(p) = node
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let exe = PathBuf::from(p);
             if exe.is_file() {
                 node_exe = Some(exe);
             } else {
-                warnings.push(format!("node helper not found, ignoring: {}", exe.display()));
+                warnings.push(format!(
+                    "node helper not found, ignoring: {}",
+                    exe.display()
+                ));
             }
         }
-        if let Some(p) = node.parser_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(p) = node
+            .parser_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let dir = PathBuf::from(p);
             if dir.join("scripts").is_dir() {
                 parser_dir = Some(dir);
             } else {
-                warnings.push(format!("parser helper folder not usable, ignoring: {}", dir.display()));
+                warnings.push(format!(
+                    "parser helper folder not usable, ignoring: {}",
+                    dir.display()
+                ));
             }
         }
     }
@@ -400,7 +429,10 @@ pub fn configure_core_helpers(req: &RecordingRequest) -> Vec<String> {
         None => clipforge_core::rec::render::clear_parser_dir(),
     }
     // POV hook resources are optional (only needed for hud="game"/camera features); use them only when present.
-    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|p| p.to_path_buf()))
+    {
         let pov = dir.join("pov");
         if pov.is_dir() {
             clipforge_core::rec::pov::set_pov_dir(pov);
@@ -462,7 +494,17 @@ mod tests {
             let outside_demo = outside_dir.join("outside demo.dem");
             fs::write(&outside_demo, b"outside").unwrap();
             let work_dir = root.join("work");
-            Env { root, hlae_exe, hlae_dir, ffmpeg, cs2_dir, csgo_dir, inside_demo, outside_demo, work_dir }
+            Env {
+                root,
+                hlae_exe,
+                hlae_dir,
+                ffmpeg,
+                cs2_dir,
+                csgo_dir,
+                inside_demo,
+                outside_demo,
+                work_dir,
+            }
         }
 
         fn request_json(&self) -> Value {
@@ -519,7 +561,10 @@ mod tests {
 
         // ffmpeg.ini is written into the HLAE folder from the supplied ffmpeg path
         let ini = fs::read_to_string(env.hlae_dir.join("ffmpeg").join("ffmpeg.ini")).unwrap();
-        assert_eq!(ini, format!("[Ffmpeg]\r\nPath={}\r\n", env.ffmpeg.to_string_lossy()));
+        assert_eq!(
+            ini,
+            format!("[Ffmpeg]\r\nPath={}\r\n", env.ffmpeg.to_string_lossy())
+        );
         assert!(env.work_dir.join("parts").is_dir());
 
         // job mapping: multi-job flattening, partsDir, paths
@@ -540,7 +585,10 @@ mod tests {
         assert_eq!(job["demo"], "demos/inside demo");
         // second job's demo was linked/copied into demolab_tmp with a deterministic playdemo path
         let outside_play = clips[2]["demo"].as_str().unwrap();
-        assert!(outside_play.starts_with("demolab_tmp/outside_demo-"), "{outside_play}");
+        assert!(
+            outside_play.starts_with("demolab_tmp/outside_demo-"),
+            "{outside_play}"
+        );
         assert!(!outside_play.ends_with(".dem"));
         assert_eq!(prepared.temp.files.len(), 1);
         let linked = prepared.temp.files[0].clone();
@@ -553,8 +601,14 @@ mod tests {
             ))
         );
         let expected_tmp_dir = env.csgo_dir.join("demolab_tmp");
-        assert_eq!(prepared.temp.dir.as_deref(), Some(expected_tmp_dir.as_path()));
-        assert_eq!(prepared.clips.iter().map(|c| c.index).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(
+            prepared.temp.dir.as_deref(),
+            Some(expected_tmp_dir.as_path())
+        );
+        assert_eq!(
+            prepared.clips.iter().map(|c| c.index).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
         assert_eq!(
             prepared.parts_dir,
             env.work_dir.join("parts").to_string_lossy().into_owned()
@@ -579,7 +633,11 @@ mod tests {
         assert!(err.contains("HLAE.exe not found"), "{err}");
 
         req.hlae.exe = env.hlae_exe.to_string_lossy().into_owned();
-        req.ffmpeg.path = env.root.join("no_ffmpeg.exe").to_string_lossy().into_owned();
+        req.ffmpeg.path = env
+            .root
+            .join("no_ffmpeg.exe")
+            .to_string_lossy()
+            .into_owned();
         let err = prepare_run(&req).err().expect("must fail");
         assert!(err.contains("ffmpeg not found"), "{err}");
 
@@ -630,7 +688,12 @@ mod tests {
         assert_eq!(job["clips"][0]["fx"]["keys"], false);
         assert_eq!(job["clips"][1]["fx"]["hud"], "killfeed");
         assert!(job["clips"][1]["fx"].get("keys").is_none());
-        assert!(warnings.iter().any(|w| w.contains("HUD/keys helper unavailable or failed")), "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("HUD/keys helper unavailable or failed")),
+            "{warnings:?}"
+        );
     }
 
     #[test]
