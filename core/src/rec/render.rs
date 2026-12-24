@@ -298,7 +298,8 @@ fn any_clip_fov_override(j: &Job) -> bool { j.clips.iter().any(|c| c.fx.fov.is_s
 // (within MAX_REC_FPS), slow-mo and choruses get at least 3 so the slowdown uses real frames, the small
 // speed changes for a track get 2
 fn rec_mult(j: &Job) -> u32 {
-    let clip_need = j.clips.iter().any(|c| clip_slowmo(j, c) || clip_edit_fx(j, c) || !c.drops.is_empty());
+    // inserts play at INSERT_SPEED (0.4x), so they need at least 3 recorded frames per output frame too
+    let clip_need = j.clips.iter().any(|c| clip_slowmo(j, c) || clip_edit_fx(j, c) || !c.drops.is_empty() || !c.inserts.is_empty());
     let need = if j.slowmo || j.edit_fx || clip_need { 3 } else if j.track.is_some() { 2 } else { 1 };
     let blur = if j.blur { j.blur_samples.clamp(3, (MAX_REC_FPS / j.fps.max(1)).max(3)) } else { 1 };
     need.max(blur)
@@ -1714,7 +1715,9 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
             } else {
                 format!("{voice}spec_show_xray {}\nexec cf_{i}_e\n", clip_xray(j, cl) as u8)
             };
-            files.push((format!("cf_{i}_ins{r}_x"), format!("mirv_campath enabled 0\nmirv_campath clear\nr_drawviewmodel 1\ncl_drawhud 1\n{next}")));
+            // mirv_fov differs per campath point during the insert; restore the clip/job baseline
+            // (same value the clip start uses) before the next clip or clip end.
+            files.push((format!("cf_{i}_ins{r}_x"), format!("mirv_campath enabled 0\nmirv_campath clear\nr_drawviewmodel 1\ncl_drawhud 1\nmirv_fov {}\n{next}", clip_fov(j, cl))));
         }
         if let Some(cn) = &cl.cine {
             // fly-around: HLAE camera path; HUD and the weapon in hand are hidden meanwhile
@@ -2844,6 +2847,95 @@ mod replay_voice_tests {
         assert!(file(&files, "cf_0_ins0").contains("addAtTick 1987 \"exec cf_0_ins0_x\"\ndemo_gototick 1850\n"));
         assert!(file(&files, "cf_0_ins0_x").ends_with("exec cf_0_e\n"));
         assert!(file(&files, "cf_0_rep0").contains("exec cf_0_ins0"));
+    }
+
+    #[test]
+    fn inserts_need_three_frames_multiplier_and_restore_clip_fov() {
+        let mut j = job(false);
+        // insert on clip 0 only: default job blur=false, no slowmo/editFx -> still needs 3x frames
+        j.clips[0].inserts = vec![Insert {
+            kill: 1936,
+            from: 1936,
+            to: 2000,
+            xml: "<?xml version=\"1.0\"?>\n<campath><points/></campath>\n".into(),
+        }];
+        assert_eq!(rec_mult(&j), 3);
+
+        // clip 0 overrides FOV to 110; clip 1 keeps job baseline 90
+        j.clips[0].fx.fov = Some(110);
+        let (head, _, files) = build_cfg(&j, 180, Path::new("w"), Path::new("cfg"));
+        assert!(head.contains("mirv_fov 90\n"));
+        assert!(file(&files, "cf_0_s").contains("mirv_fov 110\n"));
+        // generated camera XML is written into cfg dir as cf_0_ins0.xml
+        assert_eq!(
+            file(&files, "cf_0_ins0.xml"),
+            "<?xml version=\"1.0\"?>\n<campath><points/></campath>\n"
+        );
+        // insert cfg suppresses HUD/weapon/lock/voice and loads the generated XML
+        let ins = file(&files, "cf_0_ins0");
+        assert!(ins.contains("mirv_script_spec_lock 0\n"), "{ins}");
+        assert!(ins.contains("tv_listen_voice_indices 0\ntv_listen_voice_indices_h 0\n"), "{ins}");
+        assert!(ins.contains("cl_drawhud 0\nr_drawviewmodel 0\nspec_show_xray 0\n"), "{ins}");
+        assert!(ins.contains("sv_cheats 1\n"), "{ins}");
+        assert!(ins.contains("mirv_campath load \"cfg/cf_0_ins0.xml\"\nmirv_campath enabled 1\n"), "{ins}");
+        // after the insert: camera off, viewmodel/HUD back, FOV restored to the clip baseline, clip end runs
+        let x = file(&files, "cf_0_ins0_x");
+        assert!(
+            x.starts_with(
+                "mirv_campath enabled 0\nmirv_campath clear\nr_drawviewmodel 1\ncl_drawhud 1\nmirv_fov 110\n"
+            ),
+            "{x}"
+        );
+        assert!(x.contains("spec_show_xray 0\n"), "{x}");
+        assert!(x.contains("tv_listen_voice_indices 1023\n"), "{x}");
+        assert!(x.ends_with("exec cf_0_e\n"), "{x}");
+        // clip end hands over to the clip end cfg which is the only place record end lives
+        assert!(file(&files, "cf_0_e").contains("mirv_streams record end\n"));
+        // clips without inserts don't get insert cfgs (effects-only stays unchanged)
+        assert!(files.iter().all(|(name, _)| !name.starts_with("cf_1_ins")));
+
+        // no per-clip FOV override: restore the job baseline (90) as well
+        let mut plain = job(false);
+        plain.clips[0].cine = None;
+        plain.clips[0].inserts = vec![Insert {
+            kill: 1936,
+            from: 1936,
+            to: 2000,
+            xml: String::new(),
+        }];
+        let (_, _, files) = build_cfg(&plain, 60, Path::new("w"), Path::new("cfg"));
+        assert!(file(&files, "cf_0_ins0_x").contains("mirv_fov 90\n"));
+        assert_eq!(rec_mult(&plain), 3);
+    }
+
+    #[test]
+    fn per_clip_inserts_keep_order_and_restore_each_clip_fov() {
+        let mut j = job(false);
+        j.clips.iter_mut().for_each(|c| c.cine = None);
+        j.clips[0].fx.fov = Some(110);
+        j.clips[0].inserts = vec![Insert {
+            kill: 1500,
+            from: 1500,
+            to: 1564,
+            xml: "<campath/>".into(),
+        }];
+        j.clips[1].inserts = vec![Insert {
+            kill: 3500,
+            from: 3500,
+            to: 3564,
+            xml: "<campath/>".into(),
+        }];
+        let (_, run, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+        // both clips schedule their insert at clip end, and clips leave their own timeline
+        assert!(run.contains("mirv_cmd addAtTick 2000 \"exec cf_0_ins0\"\n"));
+        assert!(file(&files, "cf_0_e").contains("exec cf_0_rest\n"));
+        // clip 0's replayed schedule restores clip 1 including its insert handover
+        assert!(file(&files, "cf_0_rest").contains("exec cf_1_ins0"));
+        assert!(file(&files, "cf_0_ins0_x").contains("mirv_fov 110\n"));
+        assert!(file(&files, "cf_0_ins0_x").ends_with("exec cf_0_e\n"));
+        assert!(file(&files, "cf_1_ins0_x").contains("mirv_fov 90\n"));
+        assert!(file(&files, "cf_1_ins0_x").ends_with("exec cf_1_e\n"));
+        assert_eq!(rec_mult(&j), 3);
     }
 
     #[test]

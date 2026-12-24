@@ -2,6 +2,7 @@
 //! Protocol: newline-delimited JSON requests on stdin, responses/events on stdout, diagnostics on stderr.
 //! No network, no auto-download/update: HLAE/FFmpeg/CS2 paths are supplied by the caller.
 #![recursion_limit = "256"]
+mod camera;
 mod prep;
 mod preset;
 mod protocol;
@@ -198,6 +199,23 @@ enum Terminal {
     Error(String),
 }
 
+// `record.done` clip entry: the stable {jobId, clipId, index, file} shape plus optional per-clip
+// camera plan metadata when a camera preset resolved for the clip (omitted for POV-only clips).
+fn clip_result_entry(c: &request::ClipRef, file: Value) -> Value {
+    let mut entry = json!({
+        "jobId": c.job_id.clone(),
+        "clipId": c.clip_id.clone(),
+        "index": c.index,
+        "file": file,
+    });
+    if let Some(cam) = &c.camera
+        && let Some(obj) = entry.as_object_mut()
+    {
+        obj.insert("camera".into(), cam.clone());
+    }
+    entry
+}
+
 fn finish(ctx: &RunContext, terminal: Terminal) {
     if ctx
         .terminal
@@ -254,12 +272,7 @@ fn finish(ctx: &RunContext, terminal: Terminal) {
                     ));
                     Value::Null
                 };
-                clips_json.push(json!({
-                    "jobId": c.job_id.clone(),
-                    "clipId": c.clip_id.clone(),
-                    "index": c.index,
-                    "file": file_val,
-                }));
+                clips_json.push(clip_result_entry(c, file_val));
             }
             if !ctx.clips.is_empty() && missing_msgs.len() == ctx.clips.len() {
                 ctx.gate.send_terminal(protocol::error_event(
@@ -563,6 +576,7 @@ mod tests {
             include_str!("request.rs"),
             include_str!("prep.rs"),
             include_str!("preset.rs"),
+            include_str!("camera.rs"),
         ];
         let forbidden = [
             "ensure_hlae",
@@ -658,5 +672,39 @@ mod tests {
         );
         assert!(out.exit);
         assert_eq!(out.response.unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn clip_result_entry_keeps_base_shape_and_adds_optional_camera() {
+        let plain = request::ClipRef {
+            job_id: "job-1".into(),
+            clip_id: "clip-a".into(),
+            index: 0,
+            camera: None,
+        };
+        let entry = clip_result_entry(&plain, json!("/w/parts/part_00.mp4"));
+        assert_eq!(
+            entry,
+            json!({
+                "jobId": "job-1",
+                "clipId": "clip-a",
+                "index": 0,
+                "file": "/w/parts/part_00.mp4"
+            })
+        );
+        assert!(entry.get("camera").is_none());
+
+        let with_camera = request::ClipRef {
+            camera: Some(json!({ "mode": "orbit", "used": true, "planHash": "abc" })),
+            ..plain
+        };
+        let entry = clip_result_entry(&with_camera, Value::Null);
+        assert_eq!(entry["jobId"], "job-1");
+        assert_eq!(entry["index"], 0);
+        assert_eq!(entry["file"], Value::Null);
+        assert_eq!(
+            entry["camera"],
+            json!({ "mode": "orbit", "used": true, "planHash": "abc" })
+        );
     }
 }

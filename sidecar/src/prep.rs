@@ -695,6 +695,33 @@ mod tests {
     }
 
     #[test]
+    fn camera_fallback_warning_surfaces_in_prepared_run() {
+        let env = Env::new("camera-warn");
+        let mut req: RecordingRequest = serde_json::from_value(env.request_json()).unwrap();
+        req.jobs[0].clips[0].preset = Some(json!({
+            "id": "death-orbit",
+            "camera": { "mode": "orbit", "anchor": "last-kill", "target": "victim" }
+        }));
+        // no cameraAnchors: plan fails soft, the warning is carried into the run warnings and metadata
+        let prepared = prepare_run(&req).unwrap();
+        assert!(
+            prepared
+                .warnings
+                .iter()
+                .any(|w| w.contains("job-1 clip clip-a") && w.contains("falling back to POV")),
+            "{:?}",
+            prepared.warnings
+        );
+        assert!(prepared.job_json["clips"][0].get("inserts").is_none());
+        let cam = prepared.clips[0].camera.as_ref().expect("camera metadata");
+        assert_eq!(cam["used"], false);
+        assert_eq!(cam["fallback"], true);
+        assert_eq!(cam["take"], "pov");
+        assert!(cam["warnings"].as_array().is_some_and(|w| !w.is_empty()));
+        let _ = fs::remove_dir_all(&env.root);
+    }
+
+    #[test]
     fn write_ffmpeg_ini_creates_ffmpeg_folder_and_crlf_body() {
         let root = temp_root("ini");
         let hlae = root.join("hlae");

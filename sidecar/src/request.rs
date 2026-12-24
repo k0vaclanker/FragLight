@@ -109,7 +109,6 @@ pub struct JobSpec {
     #[allow(dead_code)]
     pub map: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub tickrate: Option<u32>,
     #[serde(default)]
     pub player: PlayerSpec,
@@ -157,6 +156,8 @@ pub struct ClipSpec {
     pub tail_secs: Option<u32>,
     #[serde(default)]
     pub preset: Option<Value>,
+    #[serde(default)]
+    pub camera_anchors: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -183,11 +184,12 @@ pub struct HitSpec {
     pub head: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ClipRef {
     pub job_id: String,
     pub clip_id: String,
     pub index: usize,
+    pub camera: Option<Value>,
 }
 
 pub struct MappedJob {
@@ -602,6 +604,38 @@ pub fn build_engine_job(
                 }
             }
 
+            // Slice 4B: optional camera preset planning. Missing/invalid anchors fall back to POV
+            // with a warning; pov-only/effects-only clips keep the exact previous job shape.
+            let mut camera_meta: Option<Value> = None;
+            let mut camera_inserts: Vec<Value> = Vec::new();
+            if let Some(camera_spec) = crate::camera::parse_camera(clip.preset.as_ref()) {
+                let camera_ctx = crate::camera::CameraCtx {
+                    clip_start: clip.start_tick,
+                    clip_end: clip.end_tick,
+                    tickrate: job.tickrate.unwrap_or(64).max(1),
+                    last_kill_tick: kill_ticks.iter().copied().max(),
+                    pov_steamid: job.player.steamid.as_deref(),
+                    pov_slot: job.player.slot.map(|s| s as u8),
+                };
+                let plan = crate::camera::plan_clip_camera(
+                    &camera_spec,
+                    clip.camera_anchors.as_ref(),
+                    &camera_ctx,
+                );
+                for warning in &plan.warnings {
+                    warnings.push(format!("{ctx}: {warning}"));
+                }
+                if let Some(insert) = &plan.insert {
+                    camera_inserts.push(json!({
+                        "kill": insert.kill,
+                        "from": insert.from,
+                        "to": insert.to,
+                        "xml": insert.xml.clone(),
+                    }));
+                }
+                camera_meta = serde_json::to_value(&plan.metadata).ok();
+            }
+
             let index = clips_json.len();
             let mut clip_json = json!({
                 "accountId": account_id,
@@ -631,11 +665,15 @@ pub fn build_engine_job(
             if let Some((lo, hi)) = clip_voice {
                 clip_json["voice"] = json!([lo, hi]);
             }
+            if !camera_inserts.is_empty() {
+                clip_json["inserts"] = Value::Array(camera_inserts);
+            }
             clips_json.push(clip_json);
             clip_refs.push(ClipRef {
                 job_id: job.id.clone(),
                 clip_id: clip.id.clone(),
                 index,
+                camera: camera_meta,
             });
         }
     }
@@ -1370,6 +1408,268 @@ mod tests {
         assert_eq!(
             mapped.job["clips"][2]["fx"],
             json!({ "hsZoom": true, "fov": 80 })
+        );
+    }
+
+    fn camera_anchors_for(kill_tick: u32) -> Value {
+        json!({
+            "version": 1,
+            "anchor": {
+                "killTick": kill_tick,
+                "attackerSteamid": "76561198000000000",
+                "victimSteamid": "76561198000000001",
+                "attackerSlot": 3,
+                "victimSlot": 5,
+                "killIndex": 0
+            },
+            "round": {
+                "startTick": 400,
+                "freezeEndTick": 500,
+                "endTick": 2600,
+                "nextStartTick": 4000
+            },
+            "gameTimeOffset": 10.0,
+            "stepTicks": 2,
+            "players": [
+                {
+                    "steamid": "76561198000000001",
+                    "slot": 5,
+                    "role": "victim",
+                    "samples": [
+                        [500, 100.0, 200.0, 0.0, 45.0, -5.0, true, 0.0],
+                        [1000, 100.0, 200.0, 0.0, 45.0, -5.0, true, 0.0],
+                        [kill_tick, 100.0, 200.0, 0.0, 45.0, -5.0, true, 0.0],
+                        [2000, 100.0, 200.0, 0.0, 45.0, -5.0, false, 0.0],
+                        [4000, 100.0, 200.0, 0.0, 45.0, -5.0, false, 0.0]
+                    ]
+                },
+                {
+                    "steamid": "76561198000000000",
+                    "slot": 3,
+                    "role": "killer",
+                    "samples": [
+                        [500, 0.0, 100.0, 0.0, 0.0, 0.0, true, 0.0],
+                        [1000, 0.0, 100.0, 0.0, 0.0, 0.0, true, 0.0],
+                        [kill_tick, 0.0, 100.0, 0.0, 0.0, 0.0, true, 0.0],
+                        [2000, 0.0, 100.0, 0.0, 0.0, 0.0, true, 0.0],
+                        [4000, 0.0, 100.0, 0.0, 0.0, 0.0, true, 0.0]
+                    ]
+                },
+                {
+                    "steamid": "76561198000000002",
+                    "slot": 4,
+                    "role": "pov",
+                    "samples": [
+                        [500, 50.0, 150.0, 0.0, 180.0, 0.0, true, 0.0],
+                        [1000, 50.0, 150.0, 0.0, 180.0, 0.0, true, 0.0],
+                        [kill_tick, 50.0, 150.0, 0.0, 180.0, 0.0, true, 0.0],
+                        [2000, 50.0, 150.0, 0.0, 180.0, 0.0, true, 0.0],
+                        [4000, 50.0, 150.0, 0.0, 180.0, 0.0, true, 0.0]
+                    ]
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn camera_preset_and_anchors_map_to_insert_and_metadata() {
+        let mut req = sample_request();
+        req.jobs[0].clips[0].preset = Some(json!({
+            "id": "death-orbit",
+            "version": 2,
+            "effects": { "slowmo": true, "hud": "killfeed" },
+            "camera": {
+                "mode": " ORBIT ",
+                "anchor": "last-kill",
+                "target": "victim",
+                "startDelaySec": 0.1,
+                "durationSec": 1.0,
+                "distance": 120,
+                "height": 40,
+                "orbitDeg": 90,
+                "yawOffsetDeg": 10,
+                "panDeg": 60,
+                "fovStart": 90,
+                "fovEnd": 70,
+                "easing": "ease-out",
+                "speed": 0.5,
+                "pushIn": 0.9,
+                "xml": "<campath><points/></campath>",
+                "commands": ["quit"]
+            }
+        }));
+        req.jobs[0].clips[0].camera_anchors = Some(camera_anchors_for(1200));
+
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        assert!(mapped.warnings.is_empty(), "{:?}", mapped.warnings);
+        let clips = mapped.job["clips"].as_array().unwrap();
+        // preset effects still map exactly as in Slice 3B; camera must not leak into fx
+        assert_eq!(clips[0]["fx"], json!({ "slowmo": true, "hud": "killfeed" }));
+        // one post-kill camera insert: kill=anchorTick, from/to=camera window (delay 0.1s=6 ticks, 1.0s=64 ticks)
+        let inserts = clips[0]["inserts"].as_array().unwrap();
+        assert_eq!(inserts.len(), 1);
+        assert_eq!(inserts[0]["kill"], 1200);
+        assert_eq!(inserts[0]["from"], 1206);
+        assert_eq!(inserts[0]["to"], 1270);
+        let xml = inserts[0]["xml"].as_str().unwrap();
+        assert!(xml.starts_with("<?xml version=\"1.0\""));
+        assert!(xml.contains("<campath>\n<points>\n"));
+        assert!(xml.contains("<p t=\"28.84375\""), "{xml}"); // 10 + 1206/64
+        assert!(xml.contains("fov=\"90.00\""));
+        // caller-supplied raw XML/commands never pass through
+        assert!(!xml.contains("quit"));
+        assert!(!xml.contains("<campath><points/>"));
+        // clip 1 has no camera preset: no inserts key anywhere else
+        assert!(clips[1].get("inserts").is_none());
+        assert!(clips[2].get("inserts").is_none());
+        // per-clip result metadata (returned in record.done clip entries)
+        assert!(mapped.clips[0].camera.is_some());
+        assert!(mapped.clips[1].camera.is_none());
+        let cam = mapped.clips[0].camera.as_ref().unwrap();
+        assert_eq!(cam["mode"], "orbit");
+        assert_eq!(cam["used"], true);
+        assert_eq!(cam["anchor"], "last-kill");
+        assert_eq!(cam["anchorTick"], 1200);
+        assert_eq!(cam["target"], "victim");
+        assert_eq!(cam["role"], "victim");
+        assert_eq!(cam["window"], json!({ "startTick": 1206, "endTick": 1270 }));
+        assert_eq!(cam["fov"], json!({ "start": 90.0, "end": 70.0 }));
+        assert_eq!(cam["distance"], 120.0);
+        assert_eq!(cam["height"], 40.0);
+        assert_eq!(cam["orbitDeg"], 90.0);
+        assert_eq!(cam["yawOffsetDeg"], 10.0);
+        assert_eq!(cam["panDeg"], 60.0);
+        assert_eq!(cam["easing"], "ease-out");
+        assert_eq!(cam["speed"], 0.5);
+        assert_eq!(cam["pushIn"], 0.9);
+        assert_eq!(cam["take"], "insert");
+        assert_eq!(cam["fallback"], false);
+        assert_eq!(cam["geometryUsed"], false);
+        assert_eq!(cam["planHash"].as_str().unwrap().len(), 16);
+        assert_eq!(cam["warnings"], json!([]));
+        // deterministic planning
+        let mapped_b = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        assert_eq!(mapped.job, mapped_b.job);
+        assert_eq!(mapped.clips[0].camera, mapped_b.clips[0].camera);
+    }
+
+    #[test]
+    fn camera_missing_or_malformed_anchors_fall_back_to_pov_with_warning() {
+        let mut req = sample_request();
+        req.jobs[0].clips[0].preset = Some(json!({
+            "id": "death-orbit",
+            "camera": { "mode": "orbit", "anchor": "last-kill", "target": "victim" }
+        }));
+        // no cameraAnchors on the clip
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        let clips = mapped.job["clips"].as_array().unwrap();
+        assert!(clips[0].get("inserts").is_none());
+        let cam = mapped.clips[0].camera.as_ref().unwrap();
+        assert_eq!(cam["used"], false);
+        assert_eq!(cam["fallback"], true);
+        assert_eq!(cam["take"], "pov");
+        assert!(cam["warnings"].as_array().is_some_and(|w| !w.is_empty()));
+        assert!(mapped.clips[1].camera.is_none());
+        assert_eq!(mapped.warnings.len(), 1);
+        assert!(
+            mapped.warnings[0].contains("job-1 clip clip-a")
+                && mapped.warnings[0].contains("falling back to POV"),
+            "{:?}",
+            mapped.warnings
+        );
+        // malformed anchors (wrong version) also fail soft, not the run
+        req.jobs[0].clips[0].camera_anchors = Some(json!({ "version": 2, "anchor": {} }));
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        assert!(mapped.job["clips"][0].get("inserts").is_none());
+        assert_eq!(mapped.clips[0].camera.as_ref().unwrap()["fallback"], true);
+        assert!(
+            mapped
+                .warnings
+                .iter()
+                .any(|w| w.contains("invalid camera anchors"))
+        );
+        // non-monotonic samples fail soft too
+        let mut bad = camera_anchors_for(1200);
+        bad["players"][0]["samples"][1][0] = json!(999);
+        req.jobs[0].clips[0].camera_anchors = Some(bad);
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        assert!(mapped.job["clips"][0].get("inserts").is_none());
+        assert_eq!(mapped.clips[0].camera.as_ref().unwrap()["fallback"], true);
+    }
+
+    #[test]
+    fn camera_absent_unknown_or_post_zoom_keeps_pov_engine_job_shape() {
+        let req = sample_request();
+        let baseline = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        assert!(baseline.clips.iter().all(|c| c.camera.is_none()));
+        let base_clips = baseline.job["clips"].as_array().unwrap();
+        for clip in base_clips {
+            assert!(clip.get("inserts").is_none());
+            assert!(clip.get("camera").is_none());
+        }
+
+        // unknown camera mode resolves to POV-only with no warning and no metadata
+        let mut unknown = sample_request();
+        unknown.jobs[0].clips[0].preset =
+            Some(json!({ "camera": { "mode": "nope", "anchor": "last-kill" } }));
+        let mapped = build_engine_job(&unknown, &demos_for(&unknown), "stamp").unwrap();
+        assert_eq!(mapped.job, baseline.job);
+        assert!(mapped.warnings.is_empty());
+        assert!(mapped.clips[0].camera.is_none());
+
+        // post-zoom needs no anchors, emits metadata only and no insert; effects-only job shape survives
+        let mut post = sample_request();
+        post.jobs[0].clips[0].preset = Some(json!({
+            "effects": { "slowmo": true },
+            "camera": { "mode": "post-zoom", "anchor": "last-kill", "target": "victim" }
+        }));
+        let mapped = build_engine_job(&post, &demos_for(&post), "stamp").unwrap();
+        assert!(mapped.warnings.is_empty());
+        let clips = mapped.job["clips"].as_array().unwrap();
+        assert!(clips[0].get("inserts").is_none());
+        assert_eq!(clips[0]["fx"], json!({ "slowmo": true }));
+        assert_eq!(clips[1], baseline.job["clips"][1]);
+        assert_eq!(clips[2], baseline.job["clips"][2]);
+        let cam = mapped.clips[0].camera.as_ref().unwrap();
+        assert_eq!(cam["mode"], "post-zoom");
+        assert_eq!(cam["used"], false);
+        assert_eq!(cam["fallback"], false);
+        assert_eq!(cam["take"], "post-zoom");
+        assert!(mapped.clips[1].camera.is_none());
+    }
+
+    #[test]
+    fn camera_metadata_follows_flattened_clip_order_and_geometry_warns() {
+        let mut req = sample_request();
+        req.jobs[0].clips[0].preset = Some(json!({
+            "camera": { "mode": "orbit", "anchor": "last-kill", "target": "victim", "durationSec": 0.5 }
+        }));
+        let mut anchors = camera_anchors_for(1200);
+        anchors["geometryPath"] = json!("/definitely/not/a/real/awmh.mesh");
+        req.jobs[0].clips[0].camera_anchors = Some(anchors);
+        req.jobs[0].clips[1].preset = Some(json!({
+            "camera": { "mode": "chase", "anchor": "last-kill", "target": "killer" }
+        }));
+        // clip-b has camera preset but no anchors -> fallback
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        assert_eq!(mapped.clips.len(), 3);
+        let clips = mapped.job["clips"].as_array().unwrap();
+        assert_eq!(clips[0]["inserts"].as_array().unwrap().len(), 1);
+        assert!(clips[1].get("inserts").is_none());
+        assert!(clips[2].get("inserts").is_none());
+        assert_eq!(mapped.clips[0].camera.as_ref().unwrap()["used"], true);
+        assert_eq!(
+            mapped.clips[0].camera.as_ref().unwrap()["geometryUsed"],
+            false
+        );
+        assert_eq!(mapped.clips[1].camera.as_ref().unwrap()["fallback"], true);
+        assert!(mapped.clips[2].camera.is_none());
+        assert!(mapped.warnings.iter().any(|w| w.contains("geometryPath")));
+        assert!(
+            mapped
+                .warnings
+                .iter()
+                .any(|w| w.contains("clip-b") && w.contains("falling back to POV"))
         );
     }
 

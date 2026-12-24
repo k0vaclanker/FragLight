@@ -119,8 +119,9 @@ Async events have no `id`:
 
 ## Clip presets (Slice 3B)
 
-`clip.preset` is read as a declarative `{ id, version?, effects: { ... } }` document. Only the
-whitelisted `effects` bag is used; unknown keys, raw console commands and invalid values (wrong
+`clip.preset` is read as a declarative `{ id, version?, effects: { ... }, camera?: { ... } }`
+document. Only the whitelisted `effects` bag is used here; `camera` is parsed separately (Slice 4B,
+below) and never leaks into `effects`. Unknown keys, raw console commands and invalid values (wrong
 types, non-whitelisted enums, non-integer or out-of-range `fov`) are stripped deterministically.
 A missing/empty/unknown preset is `pov-only` and leaves the Slice 1 parity behavior untouched.
 Effects are resolved per clip into `Clip.fx` overrides and per-clip `cine`/`tail`/`voice`
@@ -171,9 +172,152 @@ metadata, so clips with different presets can live in one job with deterministic
   demo, and never calls network/download/update functions. `-insecure` HLAE/CS2 injection is the
   expected recording setup, not a sidecar download.
 
+## Camera presets (Slice 4B)
+
+`clip.preset.camera` is a whitelisted, bounded, declarative camera bag alongside `effects` (it is
+never parsed into `effects`, and raw XML/console commands in the request are ignored/stripped).
+A missing/unknown camera mode resolves to POV-only parity: no `inserts` entry, no `camera`
+metadata, no warning.
+
+| Field | Values / bounds | Default |
+| --- | --- | --- |
+| `mode` | `orbit`, `pan`, `zoom`, `static`, `chase`, `post-zoom` | required; unknown => POV-only |
+| `anchor` | `last-kill`, `victim-death`, `target-death`, `clip-end`, `round-end`, `respawn` | `last-kill` |
+| `target` | `victim`, `killer`, `pov-player`, `world` | `victim` (`killer` for `chase`) |
+| `startDelaySec` | clamped `0..1` | `0.15` |
+| `durationSec` | clamped `0.4..3.0` | `1.4` |
+| `distance` | clamped `40..250` | `140` |
+| `height` | clamped `0..150` | `50` |
+| `orbitDeg` | clamped `-180..180` | `120` |
+| `yawOffsetDeg` | clamped `-90..90` | `0` |
+| `panDeg` | clamped `30..180` | `90` |
+| `fovStart` / `fovEnd` | clamped `40..110` | `90` / `70` |
+| `easing` | `linear`, `ease-in`, `ease-out`, `ease-in-out` | `ease-out` |
+| `speed` | clamped `0.25..1` | `0.4` |
+| `pushIn` | clamped `0.7..1` | `0.88` |
+
+Enums are trimmed/lowercased; invalid enum values fall back to defaults (mode falls back to POV-only);
+invalid number types fall back to defaults and numeric values are clamped. `post-zoom` is accepted as
+a post-only mode: it emits metadata (`take: "post-zoom"`, `used: false`, `fallback: false`) but no
+in-engine camera insert in 4B (ffmpeg post zoom is not implemented in the sidecar yet).
+
+### `clip.cameraAnchors` request schema
+
+DemoLab sends this optional camelCase document only for clips whose camera preset needs world/player
+data. It is validated fail-soft: bad/missing anchors, non-monotonic samples, missing target roles or
+short windows warn and fall back to POV-only; they never fail the run.
+
+```jsonc
+{
+  "version": 1,
+  "anchor": {
+    "killTick": 1200,
+    "attackerSteamid": "76561198000000000",
+    "victimSteamid": "76561198000000001",
+    "attackerSlot": 3,
+    "victimSlot": 5,
+    "killIndex": 0
+  },
+  "round": { "startTick": 400, "freezeEndTick": 500, "endTick": 2600, "nextStartTick": 4000 },
+  "gameTimeOffset": 10.0,
+  "stepTicks": 2,
+  "players": [
+    {
+      "steamid": "76561198000000002",
+      "slot": 5,
+      "role": "victim", // "pov" | "victim" | "killer"
+      // [tick, x, y, z, yaw, pitch, alive, duck] — 2-tick cadence, strictly increasing ticks
+      "samples": [[900, 100.0, 200.0, 0.0, 45.0, -5.0, true, 0.0]]
+    }
+  ],
+  "geometryPath": "/optional/cached/awpy/de_dust2.mesh"
+}
+```
+
+- `version` must be `1`; extra/unknown fields are tolerated; numeric values must be finite; `alive`
+  accepts boolean or `0/1`; `duck` is clamped `0..1`; `stepTicks` is clamped to `1..64` (default 2)
+  and must be positive. `round.nextStartTick` may be `null`/absent on the last round (anchors that
+  need it warn/fallback).
+- Sample arrays use `yaw` then `pitch` order exactly as shown (not the `scene.cjs` frame order).
+- `geometryPath` is only probed for presence/readability (read-only, local path, never downloaded).
+  4B does **not** perform AWMH mesh collision/occlusion filtering yet; an unreadable path emits a
+  warning and continues without collision checks, while a readable path sets `geometryUsed: true`.
+  The sidecar never calls `scene3d::map_file`, Source2Viewer or any download helper.
+
+### Planning, XML and insert mapping
+
+`plan_clip_camera` is deterministic (no randomness/network) and returns one camera phase per clip in
+v1:
+
+- Anchor resolution: `last-kill`/`victim-death` use `anchor.killTick` (fallback: clip `killTicks` max);
+  `target-death` uses the victim kill tick or the target track's first alive→dead transition;
+  `clip-end` uses `clip.endTick`; `round-end` uses `round.endTick`; `respawn` uses
+  `round.nextStartTick` (missing on last round => warning + POV fallback).
+- Window: `start = anchorTick + round(startDelaySec * tickrate)`,
+  `end = min(start + round(durationSec * tickrate), nextStartTick - 8)` (for kill anchors also clamped
+  to `clip.endTick`; clip-end/round-end/respawn may run past clip end while staying before the next
+  round). A window shorter than ~`0.35s` falls back to POV with a warning. `tickrate` comes from the
+  job (`job.tickrate`, default 64).
+- Target/role: victim/killer/pov-player tracks are matched by role (preferring the anchor
+  SteamID/slot); `world` uses the midpoint of victim/killer tracks. `chase` follows the target track
+  (killer default) with a fixed relative offset computed at the window start — not a SourceMVM live
+  attach. Victim focuses at chest height; killer/pov focus at eye height adjusted by duck.
+- XML: deterministic `<?xml ...?><campath><points>` with `<p t x y z fov rx ry rz/>` every
+  `stepTicks` plus the window end. `t = gameTimeOffset + tick / tickrate`; `fov` ramps
+  `fovStart → fovEnd` through the chosen easing; orbit/pan/zoom/static/chase use `distance`, `height`,
+  `pushIn`, `yawOffsetDeg`/`orbitDeg`/`panDeg`. `rx` is 0 and `ry`/`rz` are pitch/yaw aiming at the
+  focus point using FragLight's existing campath angle convention.
+- Insert mapping: a successful in-engine phase adds exactly one entry to `clip.inserts`:
+  `{ "kill": anchorTick, "from": window.startTick, "to": window.endTick, "xml": "<generated XML>" }`.
+  Core `render.rs` keeps the existing post-kill insert splice/seek logic and writes the XML to
+  `cf_<i>_ins<r>.xml` in the CS2 cfg dir (no sidecar temp camera files or cleanup needed). Existing
+  `pov-only`/effects-only jobs keep the exact same job JSON and cfg (no `inserts` key, no camera files).
+- Core fixes in 4B: `rec_mult` now includes clips with `inserts` (camera/inserts play at the existing
+  `INSERT_SPEED` 0.4x, so at least 3 frames per output frame are recorded); after each insert,
+  `cf_<i>_ins<r>_x` restores `mirv_fov` to the clip/job baseline (`clip_fov`) alongside the existing
+  viewmodel/HUD/xray/voice/spec-lock restores. Camera `speed` is parsed/clamped and reported in
+  metadata/`planHash`; the 4B core insert playback still uses its existing fixed 0.4x slow-mo
+  (per-insert speed is deferred until the `Insert` contract grows a timing field).
+
+### Result metadata and warnings
+
+Each `record.done` clip entry keeps `{ jobId, clipId, index, file }` and adds optional `camera` when a
+camera preset was resolved for that clip (omitted for POV/effects-only clips):
+
+```json
+"camera": {
+  "mode": "orbit", "used": true, "anchor": "last-kill", "anchorTick": 1200,
+  "target": "victim", "role": "victim",
+  "window": { "startTick": 1206, "endTick": 1270 },
+  "fov": { "start": 90.0, "end": 70.0 },
+  "distance": 120.0, "height": 40.0, "orbitDeg": 90.0, "yawOffsetDeg": 10.0, "panDeg": 60.0,
+  "easing": "ease-out", "speed": 0.5, "pushIn": 0.9,
+  "take": "insert", "fallback": false, "geometryUsed": false,
+  "planHash": "0123456789abcdef", "warnings": []
+}
+```
+
+Fallbacks keep `used: false`, `fallback: true`, `take: "pov"`, no insert, and surface their messages
+both in `camera.warnings` and through the existing `record.warning` event + terminal
+`record.done.params.warnings` list (still exactly one terminal event).
+
+### Camera limitations / deferred work (4C/4D)
+
+- No forward-only pass planner yet (Slice 4C): camera inserts are still recorded as extra takes
+  after the clip/replays/tail via the existing backward `demo_gototick` seek (`from - 64`). Clips
+  whose insert/next-clip seek overlaps or moves backward are subject to the existing HLAE scheduling
+  limitation; same-window/overlapping take grouping and pass reloads are deferred.
+- No collision/occlusion filtering from `geometryPath` in 4B; no multi-phase camera timelines, live
+  bone attach, ragdoll follow, DOF or camera shake. One camera phase per clip.
+- Windows/HLAE runtime behavior of `mirv_campath` timing/FOV and insert seeks still needs the Slice 4D
+  validation checklist on the pinned HLAE `v2.193.2` + current CS2 build.
+
 ## Tests
 
 Unit tests live beside the code (`core/src/rec/render.rs`, `sidecar/src/*.rs`) and cover auto-start
 /manual cfg generation, POV pre-command ordering/lock/name fallback, slot validation, setup
-commands, request→job mapping, demo-path prep/cleanup, `ffmpeg.ini`, protocol serialization and a
-static no-network/no-download assertion for the sidecar.
+commands, request→job mapping, camera preset/anchor parsing, planner/XML determinism and bounds,
+fail-soft POV fallback + warnings, `record.done` camera metadata mapping, insert `rec_mult` and
+per-clip `mirv_fov` restore + generated insert XML cfg files, demo-path prep/cleanup, `ffmpeg.ini`,
+protocol serialization and a static no-network/no-download assertion for the sidecar (including
+`camera.rs`).
