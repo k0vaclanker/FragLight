@@ -166,6 +166,7 @@ pub struct KillSpec {
     #[serde(default)]
     pub victim: Option<String>,
     #[serde(default)]
+    #[allow(dead_code)]
     pub victim_steamid: Option<String>,
     #[serde(default)]
     pub victim_slot: Option<u32>,
@@ -519,11 +520,10 @@ pub fn build_engine_job(
                         .as_deref()
                         .map(sanitize_spec_name)
                         .filter(|n| !n.is_empty())
+                        && validate_spec_target(0, &vname).is_ok()
                     {
-                        if validate_spec_target(0, &vname).is_ok() {
-                            victims.push((k.tick, 0, Some(vname)));
-                            used_name = true;
-                        }
+                        victims.push((k.tick, 0, Some(vname)));
+                        used_name = true;
                     }
                 }
                 if victims.is_empty() {
@@ -1109,17 +1109,17 @@ mod tests {
         let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
         assert!(mapped.warnings.is_empty(), "{:?}", mapped.warnings);
         let clips = mapped.job["clips"].as_array().unwrap();
-        for idx in 0..3 {
+        for (idx, clip) in clips.iter().enumerate() {
             assert!(
-                clips[idx].get("fx").is_none(),
+                clip.get("fx").is_none(),
                 "clip {idx} must not get overrides"
             );
-            assert!(clips[idx].get("cine").is_none());
-            assert!(clips[idx].get("tail").is_none());
-            assert!(clips[idx].get("voice").is_none());
-            assert_eq!(clips[idx]["hits"], json!([]));
-            assert_eq!(clips[idx]["hsTicks"], json!([]));
-            assert_eq!(clips[idx]["shotTicks"], json!([]));
+            assert!(clip.get("cine").is_none());
+            assert!(clip.get("tail").is_none());
+            assert!(clip.get("voice").is_none());
+            assert_eq!(clip["hits"], json!([]));
+            assert_eq!(clip["hsTicks"], json!([]));
+            assert_eq!(clip["shotTicks"], json!([]));
         }
         assert_eq!(mapped.job["slowmo"], false);
         assert_eq!(mapped.job["damage"], false);

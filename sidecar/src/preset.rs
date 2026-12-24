@@ -32,7 +32,7 @@ fn as_bool(value: &Value) -> Option<bool> {
 
 fn as_enum(value: &Value, allowed: &[&str]) -> Option<String> {
     let raw = value.as_str()?.trim().to_ascii_lowercase();
-    if allowed.iter().any(|a| *a == raw.as_str()) {
+    if allowed.contains(&raw.as_str()) {
         Some(raw)
     } else {
         None

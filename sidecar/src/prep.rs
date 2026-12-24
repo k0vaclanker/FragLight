@@ -351,10 +351,8 @@ fn prepare_hud_frames(req: &RecordingRequest, job: &mut Value, warnings: &mut Ve
             let mut state = states.get(k).cloned().unwrap_or(Value::Null);
             let hud = effective_hud(job, i);
             let keys = effective_keys(job, i);
-            if !keys {
-                if let Some(o) = state.as_object_mut() {
-                    o.insert("keys".into(), Value::Null);
-                }
+            if !keys && let Some(o) = state.as_object_mut() {
+                o.insert("keys".into(), Value::Null);
             }
             let dir = work.join(format!("hud_{i}"));
             let _ = fs::remove_dir_all(&dir);
