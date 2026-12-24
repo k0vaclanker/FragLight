@@ -1,6 +1,7 @@
 //! fraglight-engine: headless sidecar for the FragLight recording engine.
 //! Protocol: newline-delimited JSON requests on stdin, responses/events on stdout, diagnostics on stderr.
 //! No network, no auto-download/update: HLAE/FFmpeg/CS2 paths are supplied by the caller.
+#![recursion_limit = "256"]
 mod prep;
 mod protocol;
 mod request;
