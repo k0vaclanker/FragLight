@@ -5,7 +5,7 @@ edition = "2024"
 
 # core/ is the shared backend (game data, history, Steam), no UI
 [workspace]
-members = ["core"]
+members = ["core", "sidecar"]
 
 [dependencies]
 iced = { version = "0.14", features = ["tokio", "canvas", "advanced", "svg", "image"] }

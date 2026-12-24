@@ -210,6 +210,12 @@ pub struct Job {
     // in-game key that starts recording (bind name in CS2: f10, ins, home…)
     #[serde(default = "default_start_key")]
     start_key: String,
+    // headless/sidecar mode: start automatically at ARM_TICK instead of waiting for the start key
+    #[serde(default)]
+    auto_start: bool,
+    // extra console commands applied to the startup cfg (from user settings), one line each
+    #[serde(default)]
+    setup_commands: Vec<String>,
     // stretch 4:3 to 16:9 (stretched, like pro players)
     #[serde(default)]
     stretch: bool,
@@ -356,6 +362,51 @@ fn concat_clips(ff: &Path, parts: &[PathBuf], dst: &Path, list: &Path) -> bool {
     ok
 }
 fn default_start_key() -> String { "f10".into() }
+
+// Deterministic per-clip output name in parts_dir (also used by the headless sidecar)
+pub fn part_file_name(index: usize) -> String {
+    format!("part_{index:02}.mp4")
+}
+
+// Player display names are only used as a fallback when no numeric slot is available. Strip command
+// delimiters/quotes/control characters so a name can never break out of the quoted `spec_player` token,
+// while keeping Unicode/emoji names intact.
+pub fn sanitize_spec_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        match ch {
+            '"' | '\\' | ';' => {}
+            '\r' | '\n' | '\t' => out.push(' '),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// Valid slots are 1..=64 (player-controller entity index). Slot 0 means "no numeric slot": fall back
+// to a non-empty sanitized display name; anything else is rejected.
+pub fn validate_spec_target(slot: u8, name: &str) -> Result<(), String> {
+    if (1..=64).contains(&slot) {
+        return Ok(());
+    }
+    if slot == 0 && !sanitize_spec_name(name).is_empty() {
+        return Ok(());
+    }
+    if slot > 64 {
+        return Err(t!("player slot must be between 1 and 64").into());
+    }
+    Err(t!("the highlighted player has no recording slot or usable name").into())
+}
+
+// `spec_player` argument (numeric slot or quoted sanitized name) and the lock value for the POV lock script.
+pub fn clip_spec_target(slot: u8, name: &str) -> (String, Option<u8>) {
+    if (1..=64).contains(&slot) {
+        (slot.to_string(), Some(slot))
+    } else {
+        (format!("\"{}\"", sanitize_spec_name(name)), None)
+    }
+}
 
 // A file name not given out yet in this render and not on disk: "R07 3K (2).mp4" for the second one
 fn unique_name(dst: PathBuf, names: &mut HashSet<PathBuf>) -> PathBuf {
@@ -1220,29 +1271,65 @@ fn post_filter(j: &Job, cl: &Clip, has_audio: bool, rubberband: bool, hud: Optio
 
 // The parser folder in the installed app's resources: own node.exe, parsing scripts and demoparser2.
 // Set on startup (lib.rs). Without it we're running from source: system node and the project's scripts/.
-static PARSER_DIR: OnceLock<PathBuf> = OnceLock::new();
+// A headless sidecar can provide its own parser dir / node executable per run; helpers are optional and
+// missing node/scripts only make fixdemo/hud/cine return errors (callers treat them as non-fatal warnings).
+static PARSER_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static NODE_EXE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
 pub fn set_parser_dir(dir: PathBuf) {
-    let _ = PARSER_DIR.set(dir);
+    if let Ok(mut g) = PARSER_DIR.lock() {
+        *g = Some(dir);
+    }
+}
+
+pub fn clear_parser_dir() {
+    if let Ok(mut g) = PARSER_DIR.lock() {
+        *g = None;
+    }
+}
+
+pub fn set_node_exe(path: Option<PathBuf>) {
+    if let Ok(mut g) = NODE_EXE.lock() {
+        *g = path;
+    }
+}
+
+fn parser_dir() -> Option<PathBuf> {
+    PARSER_DIR.lock().ok().and_then(|g| g.clone()).filter(|d| d.join("scripts").is_dir())
+}
+
+fn configured_node() -> Option<PathBuf> {
+    NODE_EXE.lock().ok().and_then(|g| g.clone()).filter(|p| p.exists())
+}
+
+fn node_program(parser: Option<&Path>) -> PathBuf {
+    if let Some(node) = configured_node() {
+        return node;
+    }
+    if let Some(node) = parser.map(|d| d.join("node.exe")).filter(|p| p.exists()) {
+        return node;
+    }
+    PathBuf::from("node")
 }
 
 fn node_command(script: &str) -> (Command, PathBuf) {
+    let parser = parser_dir();
     // In a dev build the resources are a stale copy from an old installer build (target/debug/parser)
     // that doesn't get scripts/ edits, so use the project's scripts and the system node
-    if let (false, Some(dir)) = (cfg!(debug_assertions), PARSER_DIR.get()) {
+    if let (false, Some(dir)) = (cfg!(debug_assertions), parser.as_deref()) {
         let s = dir.join("scripts").join(script);
         if s.exists() {
-            let node = dir.join("node.exe");
-            let cmd = if node.exists() { Command::new(node) } else { Command::new("node") };
-            return (cmd, s);
+            return (Command::new(node_program(Some(dir))), s);
         }
     }
-    (Command::new("node"), Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("scripts").join(script))
+    (Command::new(node_program(parser.as_deref())), Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("scripts").join(script))
 }
 
 // The app's node.exe (bundled in the installed app, system one in debug), for scripts outside scripts/
 pub(crate) fn node_exe() -> Command {
-    if let (false, Some(dir)) = (cfg!(debug_assertions), PARSER_DIR.get()) {
+    if let Some(node) = configured_node() { return Command::new(node); }
+    let parser = parser_dir();
+    if let (false, Some(dir)) = (cfg!(debug_assertions), parser.as_deref()) {
         let node = dir.join("node.exe");
         if node.exists() { return Command::new(node); }
     }
@@ -1366,10 +1453,22 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
     // keep recording when the game isn't focused (you can go to the browser): unfocused CS2 by default
     // sleeps between frames and mutes audio, so recording would crawl and audio.wav would be silent
     c += "engine_no_focus_sleep 0\nsnd_mute_losefocus 0\n";
+    // Best-effort POV lock snippet (HLAE ships it); if missing, direct spec_player commands still run.
+    c += "mirv_script_load \"mirv_script_spec_lock.js\"\n";
+    // Extra setup commands from the user settings: trimmed, single-line, no control characters.
+    for cmd in &j.setup_commands {
+        let cmd = cmd.trim();
+        if cmd.is_empty() || cmd.chars().any(char::is_control) { continue; }
+        c.push_str(cmd);
+        c.push('\n');
+    }
     // The start key is armed only once the demo really plays: pressed during loading, clipforge_run would
     // put the schedule in before the demo and its seek would go nowhere. mirv_cmd fires at demo ticks,
     // so tick ARM_TICK means the demo is loaded and running. Until then the key only prints a hint.
-    c += &format!("bind {} \"exec {ARM_WAIT}\"\n", j.start_key);
+    // In auto-start mode (headless sidecar) no key is bound; clipforge_arm runs clipforge_run itself.
+    if !j.auto_start {
+        c += &format!("bind {} \"exec {ARM_WAIT}\"\n", j.start_key);
+    }
     c += &format!("mirv_cmd clear\nmirv_cmd addAtTick {ARM_TICK} \"exec {ARM}\"\n");
 
         // whose voice chat is audible; the same command pair brings voices back after a victim POV replay
@@ -1382,7 +1481,10 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
     // First it takes the key away: a second press would add every clip's schedule again and seek back,
     // and the clips would record twice over each other. mirv_cmd clear drops the arm event, so seeking
     // back past ARM_TICK doesn't give the key back either.
-    c += &format!("bind {} \"exec {ARM_BUSY}\"\nmirv_cmd clear\n", j.start_key);
+    if !j.auto_start {
+        c += &format!("bind {} \"exec {ARM_BUSY}\"\n", j.start_key);
+    }
+    c += "mirv_cmd clear\n";
     // Settings needed after every demo load (the game opens the job's next demos by itself,
     // see cf_<i>_load below)
     let mut per_demo = format!("spec_show_xray {}\n", j.xray as u8);
@@ -1403,17 +1505,28 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
     let demo_of = |i: usize| j.clips[i].demo.as_deref().unwrap_or(&j.demo);
         // index right after the last clip of the same demo
     let group_end = |i: usize| (i..n).find(|&k| k + 1 >= n || demo_of(k + 1) != demo_of(i)).map_or(n, |k| k + 1);
-    let mut files: Vec<(String, String)> = vec![
-        (ARM_WAIT.into(), "echo \"FragLight: the demo is still loading, press the key once it plays\"\n".into()),
-        (ARM.into(), format!("bind {} \"exec clipforge_run\"\n", j.start_key)),
-        (ARM_BUSY.into(), "echo \"FragLight: recording has already started\"\n".into()),
-    ];
+    let mut files: Vec<(String, String)> = if j.auto_start {
+        vec![(ARM.into(), "exec clipforge_run\n".into())]
+    } else {
+        vec![
+            (ARM_WAIT.into(), "echo \"FragLight: the demo is still loading, press the key once it plays\"\n".into()),
+            (ARM.into(), format!("bind {} \"exec clipforge_run\"\n", j.start_key)),
+            (ARM_BUSY.into(), "echo \"FragLight: recording has already started\"\n".into()),
+        ]
+    };
         // each clip's schedule separately: a victim POV replay clears the schedule (mirv_cmd clear) so
         // seeking back doesn't rerun the clip's commands, and then restores the remaining clips
     let mut sched: Vec<String> = Vec::new();
     let mut marks: HashSet<u32> = HashSet::new();
     for (i, cl) in j.clips.iter().enumerate() {
         let mut c = String::new();
+        let (target, lock_slot) = clip_spec_target(cl.slot, &cl.name);
+        let pre_tick = cl.start.saturating_sub(32).max(1);
+        let mut pre = format!("mirv_script_spec_lock 0\nspec_mode 2\nspec_player {target}\n");
+        if let Some(slot) = lock_slot {
+            pre += &format!("mirv_script_spec_lock {slot}\n");
+        }
+        files.push((format!("cf_{i}_pre"), pre));
         let mut sky_on = if cl.night { format!("mirv_sky material \"{}\"\n", crate::rec::sky::SKY_MATERIAL) } else { String::new() };
         // HUD set explicitly at every clip start: CS2 remembers these settings between launches, and after
         // a clean intro (or a previous render in another mode) some demos lost their HUD
@@ -1434,7 +1547,7 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         if j.potato { sky_on += POTATO_CMDS; }
         files.push((
             format!("cf_{}_s", i),
-            format!("{sky_on}spec_player {}\nmirv_streams record start\n", cl.slot),
+            format!("{sky_on}spec_player {target}\nmirv_streams record start\n"),
         ));
         // third-person inserts go last in the recording (after replays and the spawn reaction)
         let fin = if cl.inserts.is_empty() { format!("cf_{i}_e") } else { format!("cf_{i}_ins0") };
@@ -1464,6 +1577,8 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
             end += "demoui\n";
         }
         files.push((format!("cf_{}_e", i), end));
+        // select POV and lock it a few ticks before the clip starts (spec_mode before spec_player)
+        c += &format!("mirv_cmd addAtTick {pre_tick} \"exec cf_{i}_pre\"\n");
         c += &format!("mirv_cmd addAtTick {} \"exec cf_{}_s\"\n", cl.start, i);
         // after the clip and replays comes the spawn reaction (if any), then the recording ends
         let after = if cl.tail.is_some() { format!("cf_{i}_tail") } else { fin.clone() };
@@ -1490,16 +1605,16 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
                 // the view jumps between two places every frame. Off for a replay that runs past that moment
             let calm = if cl.over.is_some_and(|o| to > o) { "cl_demo_predict 0\n" } else { "" };
             files.push((format!("cf_{i}_rep{r}"), format!(
-                "{mute}{calm}mirv_cmd clear\nmirv_cmd addAtTick {} \"exec cf_{i}_vic{r}\"\nmirv_cmd addAtTick {} \"exec cf_{i}_vic{r}\"\nmirv_cmd addAtTick {to} \"exec {next}\"\nspec_player {v}\ndemo_gototick {from}\n",
+                "{mute}{calm}mirv_script_spec_lock 0\nmirv_cmd clear\nmirv_cmd addAtTick {} \"exec cf_{i}_vic{r}\"\nmirv_cmd addAtTick {} \"exec cf_{i}_vic{r}\"\nmirv_cmd addAtTick {to} \"exec {next}\"\nspec_player {v}\ndemo_gototick {from}\n",
                 from + 1, from + 8
             )));
         }
         if let Some(t) = &cl.tail {
         // post-round reaction: seek to spawn, camera on the player (seeking resets the follow target like
         // in a replay, so switch on the piece's ticks too), voices audible again
-            files.push((format!("cf_{i}_tsp"), format!("spec_player {}\n", cl.slot)));
+            files.push((format!("cf_{i}_tsp"), format!("spec_player {target}\n")));
             let unmute = if mute_reps { voice.as_str() } else { "" };
-            let mut tc = format!("{unmute}mirv_cmd clear\nmirv_cmd addAtTick {} \"exec cf_{i}_tsp\"\nmirv_cmd addAtTick {} \"exec cf_{i}_tsp\"\n", t.from + 1, t.from + 8);
+            let mut tc = format!("{unmute}mirv_cmd clear\nmirv_script_spec_lock 0\nmirv_cmd addAtTick {} \"exec cf_{i}_tsp\"\nmirv_cmd addAtTick {} \"exec cf_{i}_tsp\"\n", t.from + 1, t.from + 8);
             let mut off = String::new();
             if let Some(xml) = &t.xml {
                 let path = cfg_dir.join(format!("cf_{i}_tail.xml"));
@@ -1512,7 +1627,7 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
                 off += "mirv_campath enabled 0\nmirv_campath clear\nr_drawviewmodel 1\n";
             }
             files.push((format!("cf_{i}_tail_off"), format!("{off}exec {fin}\n")));
-            tc += &format!("mirv_cmd addAtTick {} \"exec cf_{i}_tail_off\"\nspec_player {}\ndemo_gototick {}\n", t.to, cl.slot, t.from);
+            tc += &format!("mirv_cmd addAtTick {} \"exec cf_{i}_tail_off\"\nspec_player {target}\ndemo_gototick {}\n", t.to, t.from);
             files.push((format!("cf_{i}_tail"), tc));
         }
         // inserts: seek to just before the kill with the camera path on (HUD, hand weapon and voices off),
@@ -1521,7 +1636,7 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
             let path = cfg_dir.join(format!("cf_{i}_ins{r}.xml"));
             files.push((format!("cf_{i}_ins{r}.xml"), ins.xml.clone()));
             files.push((format!("cf_{i}_ins{r}"), format!(
-                "mirv_cmd clear\ntv_listen_voice_indices 0\ntv_listen_voice_indices_h 0\nsv_cheats 1\ncl_drawhud 0\nr_drawviewmodel 0\nspec_show_xray 0\n\
+                "mirv_cmd clear\nmirv_script_spec_lock 0\ntv_listen_voice_indices 0\ntv_listen_voice_indices_h 0\nsv_cheats 1\ncl_drawhud 0\nr_drawviewmodel 0\nspec_show_xray 0\n\
                  mirv_campath clear\nmirv_campath load \"{}\"\nmirv_campath enabled 1\nmirv_cmd addAtTick {} \"exec cf_{i}_ins{r}_x\"\ndemo_gototick {}\n",
                 path.to_string_lossy().replace('\\', "/"), ins.to, ins.from.saturating_sub(INSERT_LEAD)
             )));
@@ -1614,7 +1729,7 @@ fn takes(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-pub(crate) fn process_running(image: &str) -> bool {
+pub fn process_running(image: &str) -> bool {
     let mut cmd = Command::new("tasklist");
     cmd.args(["/FI", &format!("IMAGENAME eq {image}"), "/NH", "/FO", "CSV"]);
     no_window(&mut cmd);
@@ -1685,6 +1800,8 @@ fn kill_cs2() -> bool {
     let mut cmd = Command::new("taskkill");
     cmd.args(["/IM", "cs2.exe", "/F"]);
     no_window(&mut cmd);
+    // taskkill prints its result on stdout; keep the headless sidecar's protocol stdout clean
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     let _ = cmd.status();
     for _ in 0..30 {
         if !process_running("cs2.exe") { return true; }
@@ -1985,12 +2102,19 @@ fn finish_take(j: &Job, ff: &Path, d: &Path, clip: &Clip, dst: &Path, hud_dir: O
     encode(j.gpu_encoder.as_deref()) || (j.gpu_encoder.is_some() && encode(None))
 }
 
+// Headless bridge for the sidecar: accepts the engine job JSON, deserializes and starts the render.
+// The caller supplies every path explicitly; this never calls ensure_hlae/ensure_ffmpeg or any download.
+pub fn start_render_json(app: super::host::Sink, job_json: serde_json::Value) -> Result<(), String> {
+    let job: Job = serde_json::from_value(job_json).map_err(|e| t!("render job: {e}", e))?;
+    start_render(app, job)
+}
+
 pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> {
     if job.clips.is_empty() {
         return Err(t!("no clips selected").into());
     }
-    if job.clips.iter().any(|clip| !(1..=10).contains(&clip.slot)) {
-        return Err(t!("player slot must be between 1 and 10").into());
+    for clip in &job.clips {
+        validate_spec_target(clip.slot, &clip.name)?;
     }
     // The app asks before closing the game (close_cs2); this is a safety net
     if !job.reuse_last && process_running("cs2.exe") {
@@ -2124,6 +2248,10 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
         // the recording ffmpeg (HLAE starts it inside the game) logs into the recording folder, which
         // shows why the encoder didn't start (crash.rs)
             if let Some(r) = crate::rec::crash::ffreport(&work) { cmd.env("FFREPORT", r); }
+            // Headless sidecar reserves stdout for protocol JSON; never let HLAE/CS2 inherit our handles
+            cmd.stdin(std::process::Stdio::null());
+            cmd.stdout(std::process::Stdio::null());
+            cmd.stderr(std::process::Stdio::null());
             match cmd.arg("-programPath").arg(&job.cs2).arg("-cmdLine").arg(&cmdline).spawn() {
                 Ok(c) => Some(c),
                 Err(_) => {
@@ -2272,7 +2400,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                 });
                             // "2026-10-30 15-40-12 R05 3K.mp4" sorts by time like the other videos in the folder
                 let dst = match &job.parts_dir {
-                    Some(pd) => { let _ = fs::create_dir_all(pd); PathBuf::from(pd).join(format!("part_{i:02}.mp4")) }
+                    Some(pd) => { let _ = fs::create_dir_all(pd); PathBuf::from(pd).join(part_file_name(i)) }
                     None => out.join(match (clip.round, clip.kill_ticks.len()) {
                             // a piece of a moment: names must differ (two pieces can both be 1K)
                         _ if clip.group.is_some() => format!("{prefix} R{:02} part {:02}.mp4", clip.round, i + 1),
@@ -2375,7 +2503,8 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                 match &why {
                     // the game crashed before the first recording, so it's not about F10
                     Some(w) => t!("CS2 crashed before recording started. Cause: {why}", why = w.full),
-                    None => t!("recording didn't start: press {key} in game once the demo loads", key = job.start_key.to_uppercase()),
+                    None if job.auto_start => t!("recording didn't start").to_string(),
+                    None => t!("recording didn't start: press {key} in game once the demo loads", key = job.start_key.to_uppercase()).to_string(),
                 }
             } else if let Some(msg) = &no_video_err {
                 msg.clone()
@@ -2851,5 +2980,172 @@ mod group_tests {
         let info = [(None, 1, 1), (Some(1), 5, 1), (Some(1), 5, 2), (None, 6, 2), (Some(4), 9, 1), (Some(4), 9, 1), (Some(4), 9, 1)];
         assert_eq!(group_runs(&info), vec![0..1, 1..3, 3..4, 4..7]);
         assert_eq!(group_runs(&[]), Vec::<std::ops::Range<usize>>::new());
+    }
+}
+
+#[cfg(test)]
+mod sidecar_tests {
+    use super::*;
+
+    fn job_json(auto_start: bool, setup: &[&str]) -> serde_json::Value {
+        let clip = |s: u32, e: u32| serde_json::json!({
+            "accountId": 1, "name": "a", "round": 3, "start": s, "end": e, "slot": 2
+        });
+        serde_json::json!({
+            "demo": "x.dem", "hlae": "h", "cs2": "c", "out": "o", "fps": 60, "blur": false, "fov": 90,
+            "width": 1280, "height": 960, "crf": 18, "vmFov": 68.0, "vmX": 2.5, "vmY": 0.0, "vmZ": -1.5,
+            "voiceIndices": 1023, "voiceIndicesHigh": 0,
+            "autoStart": auto_start, "setupCommands": setup,
+            "clips": [clip(1000, 2000), clip(3000, 4000)],
+        })
+    }
+
+    fn job(auto_start: bool, setup: &[&str]) -> Job {
+        serde_json::from_value(job_json(auto_start, setup)).unwrap()
+    }
+
+    fn file<'a>(files: &'a [(String, String)], name: &str) -> &'a str {
+        &files.iter().find(|(n, _)| n == name).unwrap().1
+    }
+
+    #[test]
+    fn auto_start_skips_bind_and_runs_from_the_arm_schedule() {
+        let (head, run, files) = build_cfg(&job(true, &[]), 60, Path::new("w"), Path::new("cfg"));
+        // no manual key anywhere in auto-start mode
+        assert!(!head.contains("bind f10"));
+        assert!(!run.contains("bind f10"));
+        assert!(files.iter().all(|(_, body)| !body.contains("bind f10")));
+        // the existing ARM_TICK schedule triggers clipforge_arm, which runs clipforge_run itself
+        assert!(head.contains("mirv_cmd addAtTick 96 \"exec clipforge_arm\"\n"));
+        assert_eq!(file(&files, "clipforge_arm"), "exec clipforge_run\n");
+        assert!(run.starts_with("mirv_cmd clear\n"));
+        assert!(head.contains("mirv_script_load \"mirv_script_spec_lock.js\"\n"));
+    }
+
+    #[test]
+    fn manual_start_still_binds_the_key() {
+        let (head, run, files) = build_cfg(&job(false, &[]), 60, Path::new("w"), Path::new("cfg"));
+        assert!(head.contains("bind f10 \"exec clipforge_loading\"\n"));
+        assert_eq!(file(&files, "clipforge_arm"), "bind f10 \"exec clipforge_run\"\n");
+        assert!(run.starts_with("bind f10 \"exec clipforge_busy\"\nmirv_cmd clear\n"));
+        assert_eq!(file(&files, "clipforge_loading"), "echo \"FragLight: the demo is still loading, press the key once it plays\"\n");
+    }
+
+    #[test]
+    fn pov_pre_targets_and_locks_numeric_slot_before_start() {
+        let mut j = job(false, &[]);
+        j.clips[0].slot = 3;
+        j.clips[0].start = 1000;
+        // exercise replay/tail/insert cfg paths too so lock release is covered
+        j.clips[0].cine = Some(Cine {
+            kill: 1500,
+            victim_slot: Some(4),
+            orbit_xml: None,
+            orbit_end: None,
+            victims: vec![],
+        });
+        j.clips[0].tail = Some(Tail { from: 2500, to: 2756, xml: None });
+        j.clips[0].inserts = vec![Insert { kill: 1500, from: 1436, to: 1564, xml: String::new() }];
+        let (_, run, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+        assert_eq!(
+            file(&files, "cf_0_pre"),
+            "mirv_script_spec_lock 0\nspec_mode 2\nspec_player 3\nmirv_script_spec_lock 3\n"
+        );
+        let pre = "mirv_cmd addAtTick 968 \"exec cf_0_pre\"\n";
+        let start = "mirv_cmd addAtTick 1000 \"exec cf_0_s\"\n";
+        assert!(run.contains(pre) && run.contains(start));
+        assert!(run.find(pre).unwrap() < run.find(start).unwrap());
+        // clip start also targets the numeric slot (never the display name)
+        assert!(file(&files, "cf_0_s").contains("spec_player 3\nmirv_streams record start\n"));
+        assert!(!file(&files, "cf_0_s").contains("spec_player a"));
+        // replay/tail/insert paths release the lock so they don't fight other camera targets
+        assert!(file(&files, "cf_0_rep0").contains("mirv_script_spec_lock 0\n"));
+        assert!(file(&files, "cf_0_tail").contains("mirv_script_spec_lock 0\n"));
+        assert!(file(&files, "cf_0_ins0").contains("mirv_script_spec_lock 0\n"));
+    }
+
+    #[test]
+    fn pov_pre_tick_is_clamped_to_one() {
+        let mut j = job(false, &[]);
+        j.clips[0].start = 10;
+        let (_, run, _) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+        assert!(run.contains("mirv_cmd addAtTick 1 \"exec cf_0_pre\"\n"));
+        assert!(run.contains("mirv_cmd addAtTick 10 \"exec cf_0_s\"\n"));
+        assert!(run.find("exec cf_0_pre").unwrap() < run.find("exec cf_0_s").unwrap());
+    }
+
+    #[test]
+    fn pov_name_fallback_for_slot_zero_is_sanitized_and_never_locks() {
+        let mut j = job(false, &[]);
+        j.clips[0].slot = 0;
+        j.clips[0].name = "  KÁZSÉ\"; quit\r\n♿  ".into();
+        let (_, _, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+        assert_eq!(
+            file(&files, "cf_0_pre"),
+            "mirv_script_spec_lock 0\nspec_mode 2\nspec_player \"KÁZSÉ quit ♿\"\n"
+        );
+        assert!(file(&files, "cf_0_s").contains("spec_player \"KÁZSÉ quit ♿\"\n"));
+        let pre = file(&files, "cf_0_pre");
+        assert!(!pre.contains(';'));
+        assert!(!pre.contains('\r'));
+        assert_eq!(pre.lines().count(), 3);
+    }
+
+    #[test]
+    fn slot_validation_accepts_1_to_64_and_sanitized_name_fallback() {
+        assert!(validate_spec_target(1, "").is_ok());
+        assert!(validate_spec_target(64, "").is_ok());
+        assert!(validate_spec_target(0, "KÁZSÉ♿♿").is_ok());
+        assert!(validate_spec_target(0, "  \";\r\n  ").is_err());
+        assert!(validate_spec_target(65, "KÁZSÉ♿♿").is_err());
+        assert_eq!(clip_spec_target(64, "ignored"), ("64".to_string(), Some(64u8)));
+        assert_eq!(clip_spec_target(0, "KÁZSÉ♿♿"), ("\"KÁZSÉ♿♿\"".to_string(), None));
+        assert_eq!(sanitize_spec_name("  a\"b;c\\d\r\ne  "), "abcd e");
+    }
+
+    #[test]
+    fn start_render_json_rejects_invalid_targets_before_starting_anything() {
+        // validation runs before CS2 checks/launch, so this fails without touching the filesystem or game
+        let mut bad_slot = job_json(false, &[]);
+        bad_slot["clips"][0]["slot"] = serde_json::json!(65);
+        let err = start_render_json(std::sync::Arc::new(|_: crate::rec::host::Ev| {}), bad_slot).unwrap_err();
+        assert!(err.contains("between 1 and 64"), "{err}");
+
+        let mut no_target = job_json(false, &[]);
+        no_target["clips"][0]["slot"] = serde_json::json!(0);
+        no_target["clips"][0]["name"] = serde_json::json!("\"\";\r\n");
+        let err = start_render_json(std::sync::Arc::new(|_: crate::rec::host::Ev| {}), no_target).unwrap_err();
+        assert!(err.contains("no recording slot or usable name"), "{err}");
+
+        let err = start_render_json(std::sync::Arc::new(|_: crate::rec::host::Ev| {}), serde_json::json!({ "demo": "x" })).unwrap_err();
+        assert!(err.contains("render job"), "{err}");
+    }
+
+    #[test]
+    fn setup_commands_are_trimmed_and_control_characters_skipped() {
+        let mut j = job(false, &[]);
+        j.setup_commands = vec![
+            "  cl_drawhud 1  ".into(),
+            "".into(),
+            "   ".into(),
+            "cl_danger\r\nquit".into(),
+            "cl_draw_only_deathnotices 0".into(),
+        ];
+        let (head, _, _) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+        let lines: Vec<&str> = head.lines().collect();
+        assert!(lines.contains(&"cl_drawhud 1"));
+        assert!(lines.contains(&"cl_draw_only_deathnotices 0"));
+        assert!(!lines.iter().any(|l| l.contains("quit")));
+        // existing base startup commands stay in place
+        assert!(lines.contains(&"engine_no_focus_sleep 0"));
+        assert!(lines.contains(&"snd_mute_losefocus 0"));
+    }
+
+    #[test]
+    fn parts_are_named_deterministically() {
+        assert_eq!(part_file_name(0), "part_00.mp4");
+        assert_eq!(part_file_name(1), "part_01.mp4");
+        assert_eq!(part_file_name(99), "part_99.mp4");
+        assert_eq!(part_file_name(100), "part_100.mp4");
     }
 }

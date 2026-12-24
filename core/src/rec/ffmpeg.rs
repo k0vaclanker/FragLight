@@ -43,7 +43,22 @@ fn own() -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
+// Sidecar/headless mode supplies an explicit ffmpeg path; it always wins over discovery and never
+// triggers a download. GUI builds leave this unset.
+static EXPLICIT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+pub fn set_explicit_path(path: Option<PathBuf>) {
+    if let Ok(mut g) = EXPLICIT.lock() {
+        *g = path;
+    }
+}
+
+fn explicit() -> Option<PathBuf> {
+    EXPLICIT.lock().ok().and_then(|g| g.clone()).filter(|p| p.exists())
+}
+
 pub fn find(hlae: &str) -> Option<PathBuf> {
+    if let Some(p) = explicit() { return Some(p); }
     let dir = hlae_dir(hlae);
     dir.as_deref().and_then(hlae_bin).or_else(|| dir.as_deref().and_then(from_ini)).or_else(own).or_else(installed)
 }
@@ -56,6 +71,7 @@ fn installed() -> Option<PathBuf> {
 
 // ffmpeg that has to be passed to HLAE explicitly (not in HLAE\ffmpeg\bin), or None if HLAE finds its own
 pub fn for_hlae(hlae: &str) -> Option<PathBuf> {
+    if let Some(p) = explicit() { return Some(p); }
     let dir = hlae_dir(hlae)?;
     if hlae_bin(&dir).is_some() { return None; }
     from_ini(&dir).or_else(own).or_else(installed)
