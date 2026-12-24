@@ -4,11 +4,7 @@
 //! supplied by the caller. Only explicit `assets.check`/`assets.update` may use the network.
 #![recursion_limit = "256"]
 mod assets;
-mod camera;
-mod planner;
 mod prep;
-mod preset;
-mod protocol;
 mod request;
 
 use std::io::{self, BufRead, Write};
@@ -16,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use clipforge_core::rec::host::{Ev, Sink};
+use fraglight_engine::{camera, planner, preset, protocol};
 use serde_json::{Value, json};
 
 use prep::PreparedRun;

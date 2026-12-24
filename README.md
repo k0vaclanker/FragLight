@@ -18,8 +18,11 @@
 > recording-engine handoff. The headless recording sidecar lives in `sidecar/` (binary
 > `fraglight-engine`, Windows-build-only because `clipforge-core` has unconditional Windows
 > imports). Build it with `cargo build --release -p fraglight-engine`; CI runs sidecar clippy,
-> workspace tests and the sidecar build on Windows, with the Ubuntu job checking sidecar rustfmt
-> only. This fork has **no upstream release/auto-update path**: the inherited `BeanDx` self-updater
+> workspace tests and the sidecar build on Windows, while Ubuntu jobs check sidecar rustfmt, run
+> the pure sidecar library tests (`cargo test -p fraglight-engine --lib`) and `scripts/hud.cjs`
+> stub-parser contract tests (`node --test scripts/hud.test.cjs`; optional real-demo smoke via
+> `FRAGLIGHT_TEST_DEMO=/path/demo.dem node --test scripts/hud.test.cjs`). This fork has **no
+> upstream release/auto-update path**: the inherited `BeanDx` self-updater
 > and automatic HLAE/FFmpeg/ReShade download/ensure helpers are disabled or local-only. During
 > recording the sidecar never touches the network; only explicit `assets.check`/`assets.update`
 > requests fetch pinned upstream assets (`assets/PINS.json`). The inherited GUI is otherwise

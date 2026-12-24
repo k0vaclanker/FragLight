@@ -18,7 +18,10 @@
 > движка записи DemoLab. Headless-сайдкар записи лежит в `sidecar/` (бинарь `fraglight-engine`,
 > собирается только на Windows, потому что `clipforge-core` содержит безусловные Windows-импорты).
 > Сборка: `cargo build --release -p fraglight-engine`; CI запускает clippy сайдкара, тесты
-> workspace и сборку сайдкара на Windows, а Ubuntu-job проверяет только rustfmt сайдкара.
+> workspace и сборку сайдкара на Windows, а Ubuntu-job проверяет rustfmt сайдкара, прогоняет
+> чистые тесты библиотеки сайдкара (`cargo test -p fraglight-engine --lib`) и stub-контрактные
+> тесты `scripts/hud.cjs` (`node --test scripts/hud.test.cjs`; опциональный smoke на реальной
+> демке: `FRAGLIGHT_TEST_DEMO=/path/demo.dem node --test scripts/hud.test.cjs`).
 > В форке **нет** автообновления/релизов upstream: унаследованный самообновлятор `BeanDx` и
 > автоматические загрузчики/ensure для HLAE/FFmpeg/ReShade отключены или работают только с
 > локальными файлами. Во время записи сайдкар не обращается к сети; только явные

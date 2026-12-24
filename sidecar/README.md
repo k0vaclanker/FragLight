@@ -10,12 +10,17 @@ cargo build --release -p fraglight-engine
 ```
 
 The binary is `fraglight-engine` (`sidecar/src/main.rs`) and the package is a workspace member
-(`sidecar/Cargo.toml`). It depends only on `clipforge-core`, `serde` and `serde_json`.
+(`sidecar/Cargo.toml`); the binary links `clipforge-core` on Windows and depends on `serde` and
+`serde_json`. `sidecar/src/lib.rs` exposes the pure, core-independent modules (`protocol`,
+`preset`, `planner`, `camera`) which only need `serde`/`serde_json`.
 
-**Windows-build-only:** the workspace (`clipforge-core` + sidecar) has unconditional Windows
-imports (`windows_sys` in core/app), so the fork engine compiles, tests and runs on Windows; the
-Ubuntu CI job only enforces `cargo fmt -p fraglight-engine -- --check`. Linux remains the
-development/validation host for DemoLab's pure JS/fake-sidecar tests, not for compiling core.
+**Windows-build-only binary/workspace:** `clipforge-core` + the inherited app have unconditional
+Windows imports (`windows_sys`), so the recording binary compiles, tests and runs on Windows;
+`clipforge-core` is a `cfg(windows)` sidecar dependency and Ubuntu CI runs
+`cargo fmt -p fraglight-engine -- --check` plus `cargo test -p fraglight-engine --lib` for the
+pure sidecar library tests. Clippy, full workspace tests, the release sidecar build and the
+Windows stdio smoke test run on `windows-latest`. Linux remains the development/validation host
+for the pure sidecar tests and DemoLab's JS/fake-sidecar tests.
 
 ## No hidden network / pinned assets
 
@@ -547,3 +552,20 @@ Slice 4C adds tests for forward-only pass grouping/splits/deterministic ordering
 preservation/warnings, request/prep integration with camera metadata and cleanup, done-result
 ordering/part mapping, same-demo pass reload cfg, non-overlap cfg parity and part-index output
 naming in core.
+
+### Linux / Ubuntu CI coverage
+
+- `cargo fmt -p fraglight-engine -- --check` checks sidecar formatting only.
+- `cargo test -p fraglight-engine --lib` runs the pure sidecar library tests (`protocol`,
+  `preset`, `planner`, `camera`) without compiling `clipforge-core` (31 tests).
+- `node --test scripts/hud.test.cjs` runs stub-parser contract tests for `scripts/hud.cjs`: JSON
+  `{hud, keys}` output shape, clip/sample tick grid and freeze-end lookback, reserve accounting,
+  top scoreboard time/bomb/round-end/side fields, key mask + `IN_SPEED` shift bit + speed
+  hold/resync + missing row behavior, `weapon_fire` gun filter/burst shot ticks, `hud`/`keys`
+  mode selection, and bad args/missing-parser errors. It injects a stub
+  `@laihoe/demoparser2` through a preload hook, so no npm install, demo file or parser binary is
+  required.
+- Optional real-demo smoke test (skipped in CI unless a demo is supplied):
+  `FRAGLIGHT_TEST_DEMO=/path/demo.dem node --test scripts/hud.test.cjs` (needs
+  `@laihoe/demoparser2` resolvable, e.g. via `NODE_PATH`), or directly
+  `node scripts/hud-smoke.cjs --demo /path/demo.dem [--steamid ID --start TICK --end TICK]`.

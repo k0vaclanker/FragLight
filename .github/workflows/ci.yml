@@ -19,7 +19,7 @@ env:
 
 jobs:
   format:
-    name: Format (sidecar)
+    name: Ubuntu sidecar checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -32,12 +32,33 @@ jobs:
           rustc --version
           cargo --version
       # The fork engine/workspace is Windows-build-only (core has unconditional Windows imports), so
-      # Ubuntu CI only checks sidecar formatting; clippy/tests/build/smoke run on windows-latest below.
+      # Ubuntu CI checks sidecar formatting and runs the pure sidecar library tests; full workspace
+      # clippy/tests/build/smoke run on windows-latest below.
       # The legacy app/core code predates rustfmt (cargo fmt --all -- --check reports
       # thousands of pre-existing diffs across ~112 files), so formatting is enforced
       # on the new sidecar package to avoid a repo-wide reformat conflicting with main.
       - name: Check formatting
         run: cargo fmt -p fraglight-engine -- --check
+      # protocol/preset/planner/camera live in sidecar's lib target (serde/serde_json only);
+      # clipforge-core is a cfg(windows) dependency so Linux does not try to compile it.
+      - name: Test pure sidecar library modules
+        run: cargo test --locked -p fraglight-engine --lib
+
+  helper-test:
+    name: Helper scripts (Ubuntu, Node 22.12.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22.12.0'
+      # Stub-parser contract tests for scripts/hud.cjs; no npm install/demo required.
+      # The optional real-demo smoke test skips unless FRAGLIGHT_TEST_DEMO is provided.
+      - name: Contract tests (scripts/hud.cjs)
+        run: |
+          node --check scripts/hud-smoke.cjs
+          node --test scripts/hud.test.cjs
 
   windows:
     name: Clippy, tests and sidecar build (Windows)
