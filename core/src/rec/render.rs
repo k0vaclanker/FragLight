@@ -12,6 +12,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Optional per-clip overrides for the render settings. A missing field inherits the job-wide
+/// value, so the desktop GUI's single ClipSettings behaviour is unchanged; the headless sidecar
+/// sends these per clip when DemoLab presets differ inside one job.
+#[derive(Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClipFx {
+    pub slowmo: Option<bool>,
+    pub damage: Option<bool>,
+    pub xray: Option<bool>,
+    pub hud: Option<String>,
+    pub keys: Option<bool>,
+    pub replay_mark: Option<bool>,
+    pub replay_voice: Option<bool>,
+    pub kill_flash: Option<bool>,
+    pub flash_color: Option<String>,
+    pub hs_zoom: Option<bool>,
+    pub edit_fx: Option<bool>,
+    pub fov: Option<u32>,
+}
+
 #[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Clip {
@@ -81,6 +101,9 @@ pub struct Clip {
     // be without them, and the factor (place_track)
     #[serde(skip)]
     pub speed: Vec<(f64, f64, f64)>,
+    // per-clip effect overrides (headless sidecar presets); missing fields inherit the job values
+    #[serde(default)]
+    pub fx: ClipFx,
 }
 
 #[derive(Deserialize, Clone)]
@@ -119,6 +142,9 @@ pub struct Cine {
 pub struct Victim {
     pub kill: u32,
     pub slot: u8,
+    // fallback when no numeric victim slot is available (sanitized display name)
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -248,11 +274,32 @@ fn three() -> u32 { 3 }
 // Recording frame rate cap: above it recording and assembly take too long and the difference is invisible
 const MAX_REC_FPS: u32 = 960;
 
+// Per-clip effective settings: a Clip.fx override wins over the job-wide value (GUI jobs leave the
+// overrides empty, so they keep the exact old behaviour).
+fn clip_slowmo(j: &Job, c: &Clip) -> bool { c.fx.slowmo.unwrap_or(j.slowmo) }
+fn clip_damage(j: &Job, c: &Clip) -> bool { c.fx.damage.unwrap_or(j.damage) }
+fn clip_xray(j: &Job, c: &Clip) -> bool { c.fx.xray.unwrap_or(j.xray) }
+fn clip_hud<'a>(j: &'a Job, c: &'a Clip) -> &'a str { c.fx.hud.as_deref().unwrap_or(j.hud.as_str()) }
+fn clip_keys(j: &Job, c: &Clip) -> bool { c.fx.keys.unwrap_or(j.keys) }
+fn clip_replay_mark(j: &Job, c: &Clip) -> bool { c.fx.replay_mark.unwrap_or(j.replay_mark) }
+fn clip_replay_voice(j: &Job, c: &Clip) -> bool { c.fx.replay_voice.unwrap_or(j.replay_voice) }
+fn clip_kill_flash(j: &Job, c: &Clip) -> bool { c.fx.kill_flash.unwrap_or(j.kill_flash) }
+fn clip_flash_color<'a>(j: &'a Job, c: &'a Clip) -> &'a str {
+    c.fx.flash_color.as_deref().unwrap_or(j.flash_color.as_str())
+}
+fn clip_hs_zoom(j: &Job, c: &Clip) -> bool { c.fx.hs_zoom.unwrap_or(j.hs_zoom) }
+fn clip_edit_fx(j: &Job, c: &Clip) -> bool { c.fx.edit_fx.unwrap_or(j.edit_fx) }
+fn clip_fov(j: &Job, c: &Clip) -> u32 { c.fx.fov.unwrap_or(j.fov) }
+fn job_uses_game_hud(j: &Job) -> bool { if j.clips.is_empty() { j.hud == "game" } else { j.clips.iter().any(|c| clip_hud(j, c) == "game") } }
+fn any_clip_xray_override(j: &Job) -> bool { j.clips.iter().any(|c| c.fx.xray.is_some()) }
+fn any_clip_fov_override(j: &Job) -> bool { j.clips.iter().any(|c| c.fx.fov.is_some()) }
+
 // How many times more often we record than the final video: blur gets the chosen subframe count
 // (within MAX_REC_FPS), slow-mo and choruses get at least 3 so the slowdown uses real frames, the small
 // speed changes for a track get 2
 fn rec_mult(j: &Job) -> u32 {
-    let need = if j.slowmo || j.edit_fx || j.clips.iter().any(|c| !c.drops.is_empty()) { 3 } else if j.track.is_some() { 2 } else { 1 };
+    let clip_need = j.clips.iter().any(|c| clip_slowmo(j, c) || clip_edit_fx(j, c) || !c.drops.is_empty());
+    let need = if j.slowmo || j.edit_fx || clip_need { 3 } else if j.track.is_some() { 2 } else { 1 };
     let blur = if j.blur { j.blur_samples.clamp(3, (MAX_REC_FPS / j.fps.max(1)).max(3)) } else { 1 };
     need.max(blur)
 }
@@ -961,10 +1008,11 @@ fn clip_segs(j: &Job, cl: &Clip) -> Vec<(f64, Option<f64>, f64)> {
 
 // The same without the track's speed changes
 fn own_segs(j: &Job, cl: &Clip) -> Vec<(f64, Option<f64>, f64)> {
-    let mut segs = if !j.slowmo && cl.drops.is_empty() {
+    let slow = clip_slowmo(j, cl);
+    let mut segs = if !slow && cl.drops.is_empty() {
         vec![(0.0, None, 1.0)]
     } else {
-        let kills: Vec<f64> = if j.slowmo { cl.kill_ticks.iter().map(|&k| (k as f64 - cl.start as f64) / TICKRATE).collect() } else { vec![] };
+        let kills: Vec<f64> = if slow { cl.kill_ticks.iter().map(|&k| (k as f64 - cl.start as f64) / TICKRATE).collect() } else { vec![] };
         slowmo_segments(&kills, &cl.drops)
     };
     if cl.inserts.is_empty() { return segs; }
@@ -1182,7 +1230,7 @@ fn post_filter(j: &Job, cl: &Clip, has_audio: bool, rubberband: bool, hud: Optio
     }
     let mut chain: Vec<String> = Vec::new();
 
-    if j.damage && Path::new(DAMAGE_FONT).exists() {
+    if clip_damage(j, cl) && Path::new(DAMAGE_FONT).exists() {
         let font = DAMAGE_FONT.replacen(':', "\\:", 1);
         for (i, h) in cl.hits.iter().enumerate() {
             let t0 = at(h.tick);
@@ -1490,6 +1538,9 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
     // Settings needed after every demo load (the game opens the job's next demos by itself,
     // see cf_<i>_load below). The POV lock snippet is loaded once the demo is playing (best-effort;
     // if the snippet is missing, direct spec_player commands still run).
+    let any_xray_override = any_clip_xray_override(j);
+    let any_fov_override = any_clip_fov_override(j);
+    let any_game_hud = job_uses_game_hud(j);
     let mut per_demo = "mirv_script_load \"mirv_script_spec_lock.js\"\n".to_string();
     per_demo += &format!("spec_show_xray {}\n", j.xray as u8);
         // with our own HUD the game HUD is hidden too: the killfeed stays, the rest is drawn over the video
@@ -1498,7 +1549,7 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         // playdemo: "true" does nothing while already on, and the new map brings the spectator panel back.
         // Parts without 16384: the hook would force voice chat to the watched player's team every frame,
         // over the voice chosen in the app (res/pov/README.md)
-    if j.hud == "game" { per_demo += "mirv_pov_parts 16383\nmirv_pov false\nmirv_pov true\n"; }
+    if any_game_hud { per_demo += "mirv_pov_parts 16383\nmirv_pov false\nmirv_pov true\n"; }
     // demoui is a toggle: the panel is open when the demo starts, one command closes it.
     if j.hide_demo_ui { per_demo += "demoui\n"; }
     c += &per_demo;
@@ -1532,9 +1583,18 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         }
         files.push((format!("cf_{i}_pre"), pre));
         let mut sky_on = if cl.night { format!("mirv_sky material \"{}\"\n", crate::rec::sky::SKY_MATERIAL) } else { String::new() };
+        let clip_hud_mode = clip_hud(j, cl);
+        let clip_xray_on = clip_xray(j, cl);
+        if any_fov_override { sky_on += &format!("mirv_fov {}\n", clip_fov(j, cl)); }
+        if any_xray_override { sky_on += &format!("spec_show_xray {}\n", clip_xray_on as u8); }
         // HUD set explicitly at every clip start: CS2 remembers these settings between launches, and after
         // a clean intro (or a previous render in another mode) some demos lost their HUD
-        sky_on += &format!("cl_drawhud {}\ncl_draw_only_deathnotices {}\n", (!cl.clean) as u8, (j.hud == "killfeed" || j.hud == "match") as u8);
+        sky_on += &format!("cl_drawhud {}\ncl_draw_only_deathnotices {}\n", (!cl.clean) as u8, (clip_hud_mode == "killfeed" || clip_hud_mode == "match") as u8);
+        // per-clip "as in game" HUD toggle when presets mix HUD modes inside one job
+        if any_game_hud {
+            if clip_hud_mode == "game" { sky_on += "mirv_pov_parts 16383\nmirv_pov false\nmirv_pov true\n"; }
+            else { sky_on += "mirv_pov false\n"; }
+        }
         // the clip's own voice chat: set at clip start, and the replay mutes and restores exactly this one
         let voice = match cl.voice {
             Some((lo, hi)) => format!("tv_listen_voice_indices_h {hi}\ntv_listen_voice_indices {lo}\n"),
@@ -1562,8 +1622,9 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         if cl.night { end += "mirv_sky material default\n"; }
         end += "cl_drawhud 1\n";
         let reps = replays(cl);
+        let replay_spec_targets = replay_targets(cl);
         // the replay ran without voice chat, voices come back for the next clip
-        let mute_reps = !reps.is_empty() && !j.replay_voice;
+        let mute_reps = !reps.is_empty() && !clip_replay_voice(j, cl);
         if mute_reps { end += &voice; }
         if cl.over.is_some() { end += "cl_demo_predict 1\n"; }
         let last_in_demo = group_end(i) == i + 1;
@@ -1601,8 +1662,9 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         }
         // replays: recording continues and the demo seeks to each kill ~1.2 s before it in turn,
         // showing it through the victim's eyes until they die; after the last one the clip ends normally
-        for (r, &(from, to, v)) in reps.iter().enumerate() {
+        for (r, &(from, to, _)) in reps.iter().enumerate() {
             let next = if r + 1 < reps.len() { format!("cf_{i}_rep{}", r + 1) } else { after.clone() };
+            let v = replay_spec_targets.get(r).map(String::as_str).unwrap_or_default();
                 // seeking resets who the camera follows: spec_player before demo_gototick got lost and the
                 // replay went back to our eyes. So switch on the replay ticks, right away and once more to be sure.
             files.push((format!("cf_{i}_vic{r}"), format!("spec_player {v}\n")));
@@ -1650,7 +1712,7 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
             let next = if r + 1 < cl.inserts.len() {
                 format!("exec cf_{i}_ins{}\n", r + 1)
             } else {
-                format!("{voice}spec_show_xray {}\nexec cf_{i}_e\n", j.xray as u8)
+                format!("{voice}spec_show_xray {}\nexec cf_{i}_e\n", clip_xray(j, cl) as u8)
             };
             files.push((format!("cf_{i}_ins{r}_x"), format!("mirv_campath enabled 0\nmirv_campath clear\nr_drawviewmodel 1\ncl_drawhud 1\n{next}")));
         }
@@ -1698,16 +1760,29 @@ const REPLAY_TAIL: u32 = 48;
 // and how many before the kill it starts
 pub(crate) const REPLAY_LEAD: u32 = 77;
 
-// Kill replays through victims' eyes, in order: (tick we seek from, tick it ends, victim slot).
+// Kill replays through victims' eyes, in order: (tick we seek from, tick it ends, victim slot, name).
 // Each starts ~1.2 s before the kill and runs REPLAY_TAIL past it. The old format (last kill only) works too.
-fn replays(cl: &Clip) -> Vec<(u32, u32, u8)> {
+fn replay_list(cl: &Clip) -> Vec<(u32, u32, u8, Option<String>)> {
     let Some(cn) = cl.cine.as_ref() else { return vec![] };
-    let list: Vec<(u32, u8)> = if !cn.victims.is_empty() {
-        cn.victims.iter().map(|v| (v.kill, v.slot)).collect()
+    let list: Vec<(u32, u8, Option<String>)> = if !cn.victims.is_empty() {
+        cn.victims.iter().map(|v| (v.kill, v.slot, v.name.clone())).collect()
     } else {
-        cn.victim_slot.map(|s| vec![(cn.kill, s)]).unwrap_or_default()
+        cn.victim_slot.map(|s| vec![(cn.kill, s, None)]).unwrap_or_default()
     };
-    list.into_iter().map(|(k, s)| (k.saturating_sub(REPLAY_LEAD).max(cl.start), k + REPLAY_TAIL, s)).collect()
+    list.into_iter()
+        .filter(|(_, slot, name)| validate_spec_target(*slot, name.as_deref().unwrap_or("")).is_ok())
+        .map(|(k, s, n)| (k.saturating_sub(REPLAY_LEAD).max(cl.start), k + REPLAY_TAIL, s, n))
+        .collect()
+}
+
+fn replays(cl: &Clip) -> Vec<(u32, u32, u8)> {
+    replay_list(cl).into_iter().map(|(a, b, s, _)| (a, b, s)).collect()
+}
+
+fn replay_targets(cl: &Clip) -> Vec<String> {
+    replay_list(cl).into_iter()
+        .map(|(_, _, slot, name)| clip_spec_target(slot, name.as_deref().unwrap_or("")).0)
+        .collect()
 }
 
 fn replay_secs(cl: &Clip) -> f64 {
@@ -1881,9 +1956,10 @@ fn out_duration(j: &Job, cl: &Clip) -> f64 {
 }
 
 fn out_duration_main(j: &Job, cl: &Clip) -> f64 {
+    let slow = clip_slowmo(j, cl);
     let base = (cl.end.saturating_sub(cl.start)) as f64 / TICKRATE;
-    if !j.slowmo && cl.drops.is_empty() { return base; }
-    let kills: Vec<f64> = if j.slowmo { cl.kill_ticks.iter().map(|&k| (k as f64 - cl.start as f64) / TICKRATE).collect() } else { vec![] };
+    if !slow && cl.drops.is_empty() { return base; }
+    let kills: Vec<f64> = if slow { cl.kill_ticks.iter().map(|&k| (k as f64 - cl.start as f64) / TICKRATE).collect() } else { vec![] };
     base + slowmo_segments(&kills, &cl.drops).iter()
         .filter_map(|&(a, b, s)| b.map(|b| (b.min(base) - a.min(base)) * (1.0 / s - 1.0)))
         .sum::<f64>()
@@ -1981,18 +2057,18 @@ fn finish_take(j: &Job, ff: &Path, d: &Path, clip: &Clip, dst: &Path, hud_dir: O
         filter += &format!(";{vout}{zf}[vtz]");
         vout = "[vtz]";
     }
-    if j.kill_flash {
+    if clip_kill_flash(j, clip) {
         let segs = clip_segs(j, clip);
         let kills: Vec<f64> = clip.kill_ticks.iter()
             .map(|&k| (k as f64 - clip.start as f64) / TICKRATE)
             .filter(|&t| t >= 0.0)
             .map(|t| out_time(&segs, t)).collect();
-        if let Some(ff) = flash_filter(&kills, &j.flash_color, j.height, d) {
+        if let Some(ff) = flash_filter(&kills, clip_flash_color(j, clip), j.height, d) {
             filter += &format!(";{vout}{ff}[vflash]");
             vout = "[vflash]";
         }
     }
-    if j.hs_zoom {
+    if clip_hs_zoom(j, clip) {
         let segs = clip_segs(j, clip);
         let hs: Vec<f64> = clip.hs_ticks.iter()
             .map(|&k| (k as f64 - clip.start as f64) / TICKRATE)
@@ -2003,7 +2079,7 @@ fn finish_take(j: &Job, ff: &Path, d: &Path, clip: &Clip, dst: &Path, hud_dir: O
             vout = "[vhs]";
         }
     }
-    if j.edit_fx {
+    if clip_edit_fx(j, clip) {
         let segs = clip_segs(j, clip);
         let on_final = |ticks: &[u32]| -> Vec<f64> {
             ticks.iter().map(|&k| (k as f64 - clip.start as f64) / TICKRATE).filter(|&t| t >= 0.0).map(|t| out_time(&segs, t)).collect()
@@ -2061,7 +2137,7 @@ fn finish_take(j: &Job, ff: &Path, d: &Path, clip: &Clip, dst: &Path, hud_dir: O
         out_w = sw;
     }
     // "REC / VICTIM POV" overlay on replays, after stretching so the frame and letters don't get squashed
-    if j.replay_mark {
+    if clip_replay_mark(j, clip) {
         if let Some(rf) = replay_mark_filter(clip, &clip_segs(j, clip), out_w, j.height) {
             filter += &format!(";{vout}{rf}[vrec]");
             vout = "[vrec]";
@@ -2229,7 +2305,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
     if !dll.exists() { dll = hlae_dir.join("AfxHookSource2.dll"); }
     if !dll.exists() { return Err(t!("AfxHookSource2.dll not found next to HLAE: {dir}", dir = hlae_dir.display())); }
     // "As in game": the same hook but built with mirv_pov, from the HLAE copy next to it (pov.rs)
-    if job.hud == "game" && !reuse { dll = crate::rec::pov::prepare(&hlae_dir)?; }
+    if job_uses_game_hud(&job) && !reuse { dll = crate::rec::pov::prepare(&hlae_dir)?; }
     // Pixel world goes in before the HLAE hook: it has to be there when the game opens its files
     let pixel_dll = if job.pixel.any() && !reuse { Some(crate::rec::pixel::prepare(&job.cs2, job.pixel)?) } else { None };
     // Cinematic RTX: ReShade loads as a second DLL after the HLAE hook, only for this game launch
@@ -2404,6 +2480,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                 let clip = job.clips.get(i).cloned().unwrap_or_else(|| Clip {
                     account_id: 0, name: String::new(), round: 0, start: 0, end: 0, slot: 1,
                     kill_ticks: vec![], hits: vec![], drops: vec![], music_start: None, cine: None, hs_ticks: vec![], shot_ticks: vec![], inserts: vec![], music_fade_in: None, music_fade_out: None, night: false, clean: false, demo: None, group: None, voice: None, tail: None, over: None, speed: vec![],
+                    fx: ClipFx::default(),
                 });
                             // "2026-10-30 15-40-12 R05 3K.mp4" sorts by time like the other videos in the folder
                 let dst = match &job.parts_dir {
@@ -2419,7 +2496,9 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                 let dst = if job.parts_dir.is_some() { dst } else { unique_name(dst, &mut names) };
                                 // Raw footage is deleted only after a successful merge, otherwise it stays so the recording isn't lost
                 let hud_dir = work.join(format!("hud_{i}"));
-                let hud = (job.hud == "match" || job.keys).then_some(hud_dir.as_path());
+                let clip_hud_mode = clip_hud(&job, &clip);
+                let clip_keys_on = clip_keys(&job, &clip);
+                let hud = (clip_hud_mode == "match" || clip_keys_on).then_some(hud_dir.as_path());
                 let lyr_dir = work.join(format!("lyr_{i}"));
                 let done_before = handled.len() - 1;
                 let on_progress = |f: f64| emit(rec, (done_before as f64 + f) / total as f64);
@@ -3172,5 +3251,212 @@ mod sidecar_tests {
         disabled_json["fixDemo"] = serde_json::json!(false);
         let disabled: Job = serde_json::from_value(disabled_json).unwrap();
         assert!(!disabled.fix_demo);
+    }
+}
+
+#[cfg(test)]
+mod clip_fx_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn base_job(clips: Vec<serde_json::Value>) -> serde_json::Value {
+        json!({
+            "demo": "x.dem", "hlae": "h", "cs2": "c", "out": "o", "fps": 60, "blur": false, "fov": 90,
+            "width": 1280, "height": 960, "crf": 18, "vmFov": 68.0, "vmX": 2.5, "vmY": 0.0, "vmZ": -1.5,
+            "voiceIndices": 0, "voiceIndicesHigh": 0,
+            "clips": clips,
+        })
+    }
+
+    fn clip_json(start: u32, end: u32) -> serde_json::Value {
+        json!({
+            "accountId": 1, "name": "a", "round": 3, "start": start, "end": end, "slot": 2,
+            "killTicks": [], "hits": [], "hsTicks": [], "shotTicks": [],
+        })
+    }
+
+    fn file<'a>(files: &'a [(String, String)], name: &str) -> &'a str {
+        &files.iter().find(|(n, _)| n == name).unwrap().1
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cf_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn per_clip_fx_overrides_select_effects_without_changing_neighbours() {
+        let mut c0 = clip_json(1000, 2000);
+        c0["killTicks"] = json!([1200]);
+        c0["hsTicks"] = json!([1200]);
+        c0["shotTicks"] = json!([1100]);
+        c0["hits"] = json!([{ "tick": 1100, "dmg": 42, "head": true }]);
+        c0["fx"] = json!({
+            "slowmo": true, "damage": true, "xray": false, "hud": "killfeed", "keys": true,
+            "replayMark": true, "replayVoice": true, "killFlash": true, "flashColor": "gold",
+            "hsZoom": true, "editFx": true, "fov": 110
+        });
+        let c1 = clip_json(3000, 4000);
+        let mut raw = base_job(vec![c0, c1]);
+        raw["xray"] = json!(true);
+        let j: Job = serde_json::from_value(raw).unwrap();
+
+        assert!(clip_slowmo(&j, &j.clips[0]));
+        assert!(!clip_slowmo(&j, &j.clips[1]));
+        assert!(clip_damage(&j, &j.clips[0]));
+        assert!(!clip_damage(&j, &j.clips[1]));
+        assert!(!clip_xray(&j, &j.clips[0]));
+        assert!(clip_xray(&j, &j.clips[1]));
+        assert_eq!(clip_hud(&j, &j.clips[0]), "killfeed");
+        assert_eq!(clip_hud(&j, &j.clips[1]), "full");
+        assert!(clip_keys(&j, &j.clips[0]));
+        assert!(!clip_keys(&j, &j.clips[1]));
+        assert!(clip_replay_mark(&j, &j.clips[0]));
+        assert!(!clip_replay_mark(&j, &j.clips[1]));
+        assert!(clip_replay_voice(&j, &j.clips[0]));
+        assert!(!clip_replay_voice(&j, &j.clips[1]));
+        assert!(clip_kill_flash(&j, &j.clips[0]));
+        assert!(!clip_kill_flash(&j, &j.clips[1]));
+        assert_eq!(clip_flash_color(&j, &j.clips[0]), "gold");
+        assert_eq!(clip_flash_color(&j, &j.clips[1]), "");
+        assert!(clip_hs_zoom(&j, &j.clips[0]));
+        assert!(!clip_hs_zoom(&j, &j.clips[1]));
+        assert!(clip_edit_fx(&j, &j.clips[0]));
+        assert!(!clip_edit_fx(&j, &j.clips[1]));
+        assert_eq!(clip_fov(&j, &j.clips[0]), 110);
+        assert_eq!(clip_fov(&j, &j.clips[1]), 90);
+
+        // any clip asking for slow-mo/edit pack raises the recording multiplier for the whole job
+        assert_eq!(rec_mult(&j), 3);
+        assert!(out_duration_main(&j, &j.clips[0]) > (1000.0 / TICKRATE));
+        assert!((out_duration_main(&j, &j.clips[1]) - 1000.0 / TICKRATE).abs() < 1e-9);
+        assert!(own_segs(&j, &j.clips[0]).len() > 1);
+        assert_eq!(own_segs(&j, &j.clips[1]), vec![(0.0, None, 1.0)]);
+
+        let (head, run, files) = build_cfg(&j, 180, Path::new("w"), Path::new("cfg"));
+        assert!(head.contains("mirv_fov 90\n"));
+        assert!(!run.contains("spec_show_xray 0\n"));
+        assert!(run.contains("spec_show_xray 1\n"));
+        let s0 = file(&files, "cf_0_s");
+        assert!(s0.contains("mirv_fov 110\n"), "{s0}");
+        assert!(s0.contains("spec_show_xray 0\n"), "{s0}");
+        assert!(s0.contains("cl_draw_only_deathnotices 1\n"), "{s0}");
+        let s1 = file(&files, "cf_1_s");
+        assert!(s1.contains("mirv_fov 90\n"), "{s1}");
+        assert!(s1.contains("spec_show_xray 1\n"), "{s1}");
+        assert!(s1.contains("cl_draw_only_deathnotices 0\n"), "{s1}");
+    }
+
+    #[test]
+    fn per_clip_hud_modes_and_game_hook_toggle_in_cfg() {
+        let mut c0 = clip_json(1000, 2000);
+        c0["fx"] = json!({ "hud": "match" });
+        let mut c1 = clip_json(3000, 4000);
+        c1["fx"] = json!({ "hud": "game" });
+        let mut c2 = clip_json(5000, 6000);
+        c2["fx"] = json!({ "hud": "killfeed" });
+        let c3 = clip_json(7000, 8000);
+        let j: Job = serde_json::from_value(base_job(vec![c0, c1, c2, c3])).unwrap();
+        assert!(job_uses_game_hud(&j));
+        let (_, run, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+        assert!(run.contains("mirv_pov_parts 16383\nmirv_pov false\nmirv_pov true\n"));
+        let s0 = file(&files, "cf_0_s");
+        assert!(s0.contains("cl_draw_only_deathnotices 1\n"));
+        assert!(s0.contains("mirv_pov false\n"));
+        let s1 = file(&files, "cf_1_s");
+        assert!(s1.contains("cl_draw_only_deathnotices 0\n"));
+        assert!(s1.contains("mirv_pov_parts 16383\nmirv_pov false\nmirv_pov true\n"));
+        let s2 = file(&files, "cf_2_s");
+        assert!(s2.contains("cl_draw_only_deathnotices 1\n"));
+        assert!(s2.contains("mirv_pov false\n"));
+        let s3 = file(&files, "cf_3_s");
+        assert!(s3.contains("cl_draw_only_deathnotices 0\n"));
+    }
+
+    #[test]
+    fn per_clip_replay_voice_mark_name_fallback_and_tail_cfg() {
+        let mut c0 = clip_json(1000, 2000);
+        c0["killTicks"] = json!([1500]);
+        c0["cine"] = json!({ "kill": 1500, "victims": [{ "kill": 1500, "slot": 7 }] });
+        c0["tail"] = json!({ "from": 2200, "to": 2400 });
+        c0["fx"] = json!({ "replayVoice": true, "replayMark": true });
+
+        let mut c1 = clip_json(3000, 4000);
+        c1["killTicks"] = json!([3500]);
+        c1["cine"] = json!({ "kill": 3500, "victims": [{ "kill": 3500, "slot": 0, "name": "Victim B" }] });
+        c1["voice"] = json!([12, 0]);
+        c1["fx"] = json!({ "replayVoice": false, "replayMark": false });
+
+        let j: Job = serde_json::from_value(base_job(vec![c0, c1])).unwrap();
+        assert!(clip_replay_voice(&j, &j.clips[0]));
+        assert!(!clip_replay_voice(&j, &j.clips[1]));
+        assert!(clip_replay_mark(&j, &j.clips[0]));
+        assert!(!clip_replay_mark(&j, &j.clips[1]));
+        let (_, _, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+        // replayVoice=true keeps voice chat during the replay
+        assert!(!file(&files, "cf_0_rep0").contains("tv_listen_voice_indices 0"));
+        assert!(file(&files, "cf_0_rep0").contains("\"exec cf_0_tail\""));
+        assert!(file(&files, "cf_0_tail").contains("mirv_cmd addAtTick 2400 \"exec cf_0_tail_off\""));
+        // replayVoice=false mutes it and restores the clip's own voice mask at the clip end
+        let rep1 = file(&files, "cf_1_rep0");
+        assert!(rep1.starts_with("tv_listen_voice_indices 0\ntv_listen_voice_indices_h 0\n"), "{rep1}");
+        assert!(rep1.contains("spec_player \"Victim B\"\ndemo_gototick "), "{rep1}");
+        assert_eq!(file(&files, "cf_1_vic0"), "spec_player \"Victim B\"\n");
+        assert!(file(&files, "cf_1_s").contains("tv_listen_voice_indices_h 0\ntv_listen_voice_indices 12\n"));
+        assert!(file(&files, "cf_1_e").contains("tv_listen_voice_indices_h 0\ntv_listen_voice_indices 12\n"));
+        // replay mark only draws over clips that ask for it
+        assert!(replay_mark_filter(&j.clips[0], &clip_segs(&j, &j.clips[0]), 1280, 960).is_some());
+        assert!(replay_mark_filter(&j.clips[1], &clip_segs(&j, &j.clips[1]), 1280, 960).is_some());
+        assert!(!clip_replay_mark(&j, &j.clips[1]));
+    }
+
+    #[test]
+    fn generated_ffmpeg_plans_cover_slowmo_damage_flash_hs_zoom_and_edit_fx() {
+        let mut c0 = clip_json(1000, 2000);
+        c0["killTicks"] = json!([1200]);
+        c0["hsTicks"] = json!([1200]);
+        c0["hits"] = json!([{ "tick": 1100, "dmg": 42, "head": true }]);
+        c0["shotTicks"] = json!([1100, 1120]);
+        c0["fx"] = json!({
+            "slowmo": true, "damage": true, "killFlash": true, "flashColor": "gold",
+            "hsZoom": true, "editFx": true
+        });
+        let c1 = clip_json(3000, 4000);
+        let j: Job = serde_json::from_value(base_job(vec![c0, c1])).unwrap();
+
+        let g0 = post_filter(&j, &j.clips[0], true, false, None, false);
+        // damage numbers only draw when the Windows damage font is present (CI can be Linux)
+        if Path::new(DAMAGE_FONT).exists() {
+            assert!(g0.contains("drawtext"), "{g0}");
+            assert!(g0.contains("text='42'"), "{g0}");
+        }
+        assert!(g0.contains("split="), "slow-mo should split the clip timeline: {g0}");
+        assert!(g0.contains("rubberband") || g0.contains("atempo"), "{g0}");
+        let g1 = post_filter(&j, &j.clips[1], true, false, None, false);
+        assert!(!g1.contains("drawtext"), "{g1}");
+        assert!(g1.contains("[0:v]fps=60[v]") || g1.ends_with("[0:v]fps=60[v]"), "{g1}");
+
+        let dir = temp_dir("fx_plans");
+        let gold = flash_filter(&[1.0], clip_flash_color(&j, &j.clips[0]), 960, &dir).unwrap();
+        assert!(gold.contains("colorchannelmixer=rr=1.08:gg=0.98:bb=0.8"), "{gold}");
+        let white = flash_filter(&[1.0], "white", 960, &dir).unwrap();
+        assert!(!white.contains("colorchannelmixer="), "{white}");
+        let pink = flash_filter(&[1.0], "pink", 960, &dir).unwrap();
+        assert!(pink.contains("colorchannelmixer=rr=1.08:rb=0.06"), "{pink}");
+        assert!(dir.join("flash.cmd").is_file());
+
+        let hs = hs_zoom_filter(&[1.0], 1280, 960).unwrap();
+        assert!(hs.contains("scale=") && hs.contains("crop=w=1280:h=960"), "{hs}");
+        assert!(clip_hs_zoom(&j, &j.clips[0]));
+        assert!(!clip_hs_zoom(&j, &j.clips[1]));
+
+        let ed = edit_filter(&[1.0], &[0.5, 0.5333], &[(0.8, 2.0)], 60, 3.0, 1280, 960, &dir).unwrap();
+        assert!(ed.contains("sendcmd=f=edit.cmd"), "{ed}");
+        assert!(ed.contains("colorbalance="), "{ed}");
+        assert!(ed.contains("drawbox@bt="), "{ed}");
+        assert!(dir.join("edit.cmd").is_file());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

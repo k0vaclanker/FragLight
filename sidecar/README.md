@@ -91,26 +91,85 @@ Async events have no `id`:
 
 - Flattens jobs/clips in request order; maps player `accountId` (explicit, else
   `steamid - 76561197960265728` when valid), `name`, `round`, `startTick`/`endTick`, `slot` and
-  `killTicks` (explicit or from `kills[].tick`).
+  `killTicks` (explicit or from `kills[].tick`). Each clip also carries optional `hits` (damage
+  numbers), `hsTicks` (from `kills[].headshot`), `shotTicks` (edit-pack shake) and per-clip preset
+  `fx` overrides; clip order, `ClipRef` indexes and `parts/part_NN.mp4` association stay unchanged.
 - Engine options: `width`/`height`/`fps` from `hlae`; `fov` default 90; `hud` default `"full"`;
   `xray`; `hideDemoUi: true`; `blur:false`; `merge:false`; `keepParts:false`;
   `partsDir: workDir/parts`; `out: workDir`; `setupCommands`; `autoStart` default true;
   `startKey` default `"f10"`; `fixDemo: false` (the sidecar never runs `fixdemo.cjs`, so it cannot
-  modify the user's original demo and does not require Node). Effects/music/skins/ReShade/Pixel
-  world are disabled for parity.
+  modify the user's original demo and does not require Node). Music/skins/ReShade/Pixel world are
+  disabled; per-clip preset effects are applied through `Clip.fx` overrides (see below).
 - Engine changes in core: `Job.autoStart` (skip F10 binding, `clipforge_arm.cfg` runs
   `clipforge_run`), `Job.setupCommands` applied to the startup cfg, `Job.fixDemo` default true for
   the GUI (sidecar sets false), POV targeting parity (`mirv_script_load "mirv_script_spec_lock.js"`
   in the per-demo cfg after the demo loads, `cf_<i>_pre` ~32 ticks before clip start:
   `mirv_script_spec_lock 0`, `spec_mode 2`, `spec_player <slot>`/`"<sanitized name>"`, lock when
   numeric, plus a harmless lock re-issue in `cf_<i>_s`; slots 1..=64 and slot 0 with non-empty
-  sanitized name fallback).
+  sanitized name fallback). `Clip.fx` (`ClipFx`) holds optional per-clip overrides for
+  `slowmo`, `damage`, `xray`, `hud`, `keys`, `replayMark`, `replayVoice`, `killFlash`, `flashColor`,
+  `hsZoom`, `editFx` and `fov`; missing fields inherit the job-wide value, so the desktop GUI keeps
+  its exact old behavior and multi-clip jobs can mix presets per clip.
 - `closeRunningCs2` (default `false`): when true the sidecar closes an existing CS2 before
   `start_render_json`; when false core returns a clear "CS2 is already running" error.
 - `keepRaw` is accepted in the schema; raw takes remain in `workDir/.clipforge_last` under core's
   existing cache behavior. DemoLab owns final `workDir` cleanup and preserves workDir when `keepRaw`
   is set. `node.path`/`parserDir` are passed to core only when usable; nothing is downloaded and
   `fixdemo.cjs` is skipped in the sidecar path.
+
+## Clip presets (Slice 3B)
+
+`clip.preset` is read as a declarative `{ id, version?, effects: { ... } }` document. Only the
+whitelisted `effects` bag is used; unknown keys, raw console commands and invalid values (wrong
+types, non-whitelisted enums, non-integer or out-of-range `fov`) are stripped deterministically.
+A missing/empty/unknown preset is `pov-only` and leaves the Slice 1 parity behavior untouched.
+Effects are resolved per clip into `Clip.fx` overrides and per-clip `cine`/`tail`/`voice`
+metadata, so clips with different presets can live in one job with deterministic
+`parts/part_NN.mp4` ordering.
+
+| Preset effect | Engine mapping (per clip) |
+| --- | --- |
+| `slowmo` | `clip.fx.slowmo`; records with `rec_mult` 3x frames and post slow-mo around `killTicks` in ffmpeg (final fps stays `hlae.fps`). |
+| `damage` | `clip.fx.damage`; drawtext damage numbers from `clip.hits` (optional request `hits[]`). |
+| `xray` | `clip.fx.xray`; `spec_show_xray` set at clip start / restored after inserts. |
+| `hud` (`full|killfeed|match|game`) | `clip.fx.hud`; `cl_draw_only_deathnotices` per clip, `match` overlay frames, `game` toggles the patched `mirv_pov` hook per clip. |
+| `keys` | `clip.fx.keys`; key/speed overlay frames from `scripts/hud.cjs` into `workDir/.clipforge_tmp/<stamp>/hud_<i>`. |
+| `camVictim` | Builds `clip.cine` victim-POV replays from `kills[]` (`victimSlot` preferred, sanitized victim display name fallback); sorted by kill tick. |
+| `replayMark` | `clip.fx.replayMark`; viewfinder/REC/VICTIM POV overlay on replay segment. |
+| `replayVoice` | `clip.fx.replayVoice`; keeps voice chat audible during the victim replay instead of muting/restoring it. |
+| `voiceTail` | Per-clip `clip.tail` from optional `endsRound`/`respawn`/`nextStart`/`tailSecs` metadata; requires a non-`none` `voice` mode. |
+| `killFlash`, `flashColor` (`pink|white|gold`) | `clip.fx.killFlash` + `clip.fx.flashColor` (defaults `pink` when flash is on); ffmpeg screen-glow flash on kills. |
+| `hsZoom` | `clip.fx.hsZoom`; ffmpeg zoom on `clip.hsTicks` populated from `kills[].headshot`. |
+| `editFx` | `clip.fx.editFx`; ffmpeg grade/glow/punch-in/glitch/bars (shot shake uses optional `shotTicks`). |
+| `voice` (`none|all|team|enemy`) | Per-clip `clip.voice = [lo, hi]` mask (`all = -1,-1`; `team`/`enemy` use optional job `roster[]` slots/teams). |
+| `fov` (integer 60..120) | `clip.fx.fov`; `mirv_fov` set at clip start (job `fov` remains the baseline). |
+
+### Prerequisites and limitations (warnings instead of silent wrong output)
+
+- **`hud: "match"` and `keys`** need the optional Node/parser helper supplied via
+  `node.path`/`node.parserDir` (`scripts/hud.cjs` + `@laihoe/demoparser2`). The sidecar renders the
+  HUD/key frames before starting the engine. If the helper is missing, fails, or the clip lacks
+  `player.steamid`, the clip falls back from `match` HUD to `full` HUD, keys are disabled, and a
+  `record.warning` is emitted. POV-only clips never need Node.
+- **`hud: "game"`** needs the patched HLAE hook with `mirv_pov` (`pov/AfxHookSource2.dll` next to the
+  sidecar; dev builds also look in `res/pov`). There is no download/self-update path. When the hook
+  is unavailable the sidecar warns and falls back to `full` HUD instead of silently rendering the
+  wrong HUD; when present, `pov::prepare` copies the hook and junctions resources into the local
+  app-data copy as in the desktop app.
+- **`camVictim`** emits replay metadata only from the request `kills[]`: `victimSlot` (1..=64) is
+  preferred; if absent, the sanitized `victim` display name is used as a fallback (warned, because
+  display-name targeting is fragile). If no kill has either, the replay is skipped with a warning.
+- **`damage`** needs `hits[]` (tick/dmg/head) on the clip; otherwise the overlay is empty and a
+  warning is emitted. **`hsZoom`** needs `kills[].headshot`; **`editFx`** works without metadata but
+  the shot-shake part needs `shotTicks` (warned when absent).
+- **`voice: "team"|"enemy"`** needs optional `job.roster[]` entries (`steamid`/`accountId`, `slot`,
+  `team`); without a matching roster/team it warns and falls back to `none`. `none`/`all` need no
+  roster.
+- **`voiceTail`** requires a non-`none` voice mode and clip round metadata (`endsRound: true`,
+  `respawn`, optional `nextStart`/`tailSecs`); otherwise it warns and skips the reaction tail.
+- `fixDemo: false` is always sent; the sidecar never runs `fixdemo.cjs`, never modifies the original
+  demo, and never calls network/download/update functions. `-insecure` HLAE/CS2 injection is the
+  expected recording setup, not a sidecar download.
 
 ## Tests
 

@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use clipforge_core::rec::render::{clip_spec_target, validate_spec_target};
+use clipforge_core::rec::render::{sanitize_spec_name, validate_spec_target};
 
 pub const STEAM64_BASE: u64 = 76561197960265728;
 pub const DEFAULT_FOV: u32 = 90;
@@ -110,8 +110,20 @@ pub struct JobSpec {
     pub tickrate: Option<u32>,
     #[serde(default)]
     pub player: PlayerSpec,
+    // optional team/slot roster for per-clip voice chat masks ("team" / "enemy")
+    #[serde(default)]
+    pub roster: Vec<RosterMember>,
     #[serde(default)]
     pub clips: Vec<ClipSpec>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RosterMember {
+    pub steamid: Option<String>,
+    pub account_id: Option<u64>,
+    pub slot: Option<u32>,
+    pub team: Option<i32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -128,6 +140,18 @@ pub struct ClipSpec {
     #[serde(default)]
     pub kills: Option<Vec<KillSpec>>,
     #[serde(default)]
+    pub hits: Option<Vec<HitSpec>>,
+    #[serde(default)]
+    pub shot_ticks: Option<Vec<u32>>,
+    #[serde(default)]
+    pub ends_round: Option<bool>,
+    #[serde(default)]
+    pub respawn: Option<u32>,
+    #[serde(default)]
+    pub next_start: Option<u32>,
+    #[serde(default)]
+    pub tail_secs: Option<u32>,
+    #[serde(default)]
     pub preset: Option<Value>,
 }
 
@@ -135,6 +159,23 @@ pub struct ClipSpec {
 #[serde(rename_all = "camelCase")]
 pub struct KillSpec {
     pub tick: u32,
+    #[serde(default)]
+    pub victim: Option<String>,
+    #[serde(default)]
+    pub victim_steamid: Option<String>,
+    #[serde(default)]
+    pub victim_slot: Option<u32>,
+    #[serde(default)]
+    pub headshot: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HitSpec {
+    pub tick: u32,
+    pub dmg: u32,
+    #[serde(default)]
+    pub head: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +189,7 @@ pub struct MappedJob {
     pub job: Value,
     pub clips: Vec<ClipRef>,
     pub parts_dir: String,
+    pub warnings: Vec<String>,
 }
 
 pub fn csgo_dir(req: &RecordingRequest) -> PathBuf {
@@ -182,17 +224,71 @@ pub fn sanitize_stamp(run_id: &str) -> String {
     if trimmed.is_empty() { "render".into() } else { trimmed.to_string() }
 }
 
-pub fn resolve_account_id(player: &PlayerSpec) -> u64 {
-    if let Some(id) = player.account_id {
+pub fn account_id_of(steamid: Option<&str>, explicit: Option<u64>) -> u64 {
+    if let Some(id) = explicit {
         return id;
     }
-    let Some(raw) = player.steamid.as_deref() else { return 0 };
+    let Some(raw) = steamid else { return 0 };
     let Ok(steamid) = raw.trim().parse::<u64>() else { return 0 };
     if steamid < STEAM64_BASE {
         return 0;
     }
     let id = steamid - STEAM64_BASE;
     if id <= u32::MAX as u64 { id } else { 0 }
+}
+
+pub fn resolve_account_id(player: &PlayerSpec) -> u64 {
+    account_id_of(player.steamid.as_deref(), player.account_id)
+}
+
+fn same_roster_member(player: &PlayerSpec, member: &RosterMember, player_account: u64) -> bool {
+    if let (Some(ps), Some(ms)) = (player.steamid.as_deref(), member.steamid.as_deref()) {
+        let (ps, ms) = (ps.trim(), ms.trim());
+        if !ps.is_empty() && ps == ms {
+            return true;
+        }
+    }
+    let member_account = account_id_of(member.steamid.as_deref(), member.account_id);
+    player_account != 0 && member_account == player_account
+}
+
+// Resolves a preset voice mode to tv_listen_voice_indices mask (lo, hi) plus the effective mode.
+fn resolve_voice(
+    mode: &str,
+    player: &PlayerSpec,
+    roster: &[RosterMember],
+) -> ((i64, i64), &'static str, Option<String>) {
+    match mode {
+        "none" => ((0, 0), "none", None),
+        "all" => ((-1, -1), "all", None),
+        "team" | "enemy" => {
+            let player_account = resolve_account_id(player);
+            let me = roster
+                .iter()
+                .find(|m| same_roster_member(player, m, player_account))
+                .and_then(|m| m.team);
+            let Some(me) = me else {
+                return (
+                    (0, 0),
+                    "none",
+                    Some(format!(
+                        "voice "{mode}" needs roster[] with the player's team; falling back to "none""
+                    )),
+                );
+            };
+            let want_team = mode == "team";
+            let mut mask = 0i64;
+            for m in roster {
+                let Some(slot) = m.slot.filter(|s| (1..=64).contains(s)) else { continue };
+                let Some(team) = m.team else { continue };
+                if (team == me) == want_team {
+                    mask |= 1i64 << (slot - 1);
+                }
+            }
+            ((mask, 0), if want_team { "team" } else { "enemy" }, None)
+        }
+        _ => ((0, 0), "none", None),
+    }
 }
 
 pub fn validate_request(req: &RecordingRequest) -> Result<(), String> {
@@ -275,6 +371,7 @@ pub fn build_engine_job(
     let mut clips_json = Vec::new();
     let mut clip_refs = Vec::new();
     let mut first_demo: Option<String> = None;
+    let mut warnings: Vec<String> = Vec::new();
 
     for job in &req.jobs {
         let play_path = demos
@@ -288,7 +385,16 @@ pub fn build_engine_job(
         let slot = job.player.slot.unwrap_or(0) as u8;
         let name = job.player.name.clone().unwrap_or_default();
         validate_spec_target(slot, &name).map_err(|e| format!("job {}: {e}", job.id))?;
-        for clip in &job.clips {
+        let effects_list: Vec<crate::preset::PresetEffects> = job
+            .clips
+            .iter()
+            .map(|c| crate::preset::parse_effects(c.preset.as_ref()))
+            .collect();
+        let job_voice_any = effects_list.iter().any(|e| e.voice.is_some());
+
+        for (clip_idx, clip) in job.clips.iter().enumerate() {
+            let ctx = format!("job {} clip {}", job.id, clip.id);
+            let e = &effects_list[clip_idx];
             let kill_ticks: Vec<u32> = match &clip.kill_ticks {
                 Some(list) if !list.is_empty() => list.clone(),
                 _ => clip
@@ -299,8 +405,184 @@ pub fn build_engine_job(
                     .map(|k| k.tick)
                     .collect(),
             };
+            let kills = clip.kills.as_deref().unwrap_or(&[]);
+            let mut hs_ticks: Vec<u32> = kills
+                .iter()
+                .filter(|k| k.headshot == Some(true))
+                .map(|k| k.tick)
+                .filter(|t| *t >= clip.start_tick && *t <= clip.end_tick)
+                .collect();
+            hs_ticks.sort_unstable();
+            hs_ticks.dedup();
+            let hits_json: Vec<Value> = clip
+                .hits
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|h| json!({ "tick": h.tick, "dmg": h.dmg, "head": h.head }))
+                .collect();
+            let shot_ticks: Vec<u32> = clip.shot_ticks.clone().unwrap_or_default();
+
+            // whitelisted preset effects become per-clip `fx` overrides for core
+            let mut fx = serde_json::Map::new();
+            if let Some(v) = e.slowmo {
+                fx.insert("slowmo".into(), json!(v));
+            }
+            if let Some(v) = e.damage {
+                fx.insert("damage".into(), json!(v));
+            }
+            if let Some(v) = e.xray {
+                fx.insert("xray".into(), json!(v));
+            }
+            if let Some(v) = &e.hud {
+                fx.insert("hud".into(), json!(v));
+            }
+            if let Some(v) = e.keys {
+                fx.insert("keys".into(), json!(v));
+            }
+            if let Some(v) = e.replay_mark {
+                fx.insert("replayMark".into(), json!(v));
+            }
+            if let Some(v) = e.replay_voice {
+                fx.insert("replayVoice".into(), json!(v));
+            }
+            if let Some(v) = e.kill_flash {
+                fx.insert("killFlash".into(), json!(v));
+            }
+            if let Some(v) = &e.flash_color {
+                fx.insert("flashColor".into(), json!(v));
+            } else if e.kill_flash == Some(true) {
+                fx.insert("flashColor".into(), json!("pink"));
+            }
+            if let Some(v) = e.hs_zoom {
+                fx.insert("hsZoom".into(), json!(v));
+            }
+            if let Some(v) = e.edit_fx {
+                fx.insert("editFx".into(), json!(v));
+            }
+            if let Some(v) = e.fov {
+                fx.insert("fov".into(), json!(v));
+            }
+
+            if e.damage == Some(true) && hits_json.is_empty() {
+                warnings.push(format!(
+                    "{ctx}: damage numbers need hit metadata (hits[]); the damage overlay will be empty"
+                ));
+            }
+            if e.hs_zoom == Some(true) && hs_ticks.is_empty() {
+                warnings.push(format!(
+                    "{ctx}: hsZoom needs headshot kill metadata (kills[].headshot); the zoom will not trigger"
+                ));
+            }
+            if e.edit_fx == Some(true) && shot_ticks.is_empty() {
+                warnings.push(format!(
+                    "{ctx}: editFx shot shake needs shotTicks metadata; recording without shot shake"
+                ));
+            }
+
+            // victim POV replay (cine) from kills[].victimSlot or sanitized victim display name
+            let mut cine_val: Option<Value> = None;
+            if e.cam_victim == Some(true) {
+                let mut sorted: Vec<&KillSpec> = kills
+                    .iter()
+                    .filter(|k| k.tick >= clip.start_tick && k.tick <= clip.end_tick)
+                    .collect();
+                sorted.sort_by_key(|k| k.tick);
+                let mut victims: Vec<(u32, u8, Option<String>)> = Vec::new();
+                let mut used_name = false;
+                for k in sorted {
+                    if let Some(slot) = k.victim_slot.filter(|s| (1..=64).contains(s)) {
+                        victims.push((k.tick, slot as u8, None));
+                    } else if let Some(vname) = k
+                        .victim
+                        .as_deref()
+                        .map(sanitize_spec_name)
+                        .filter(|n| !n.is_empty())
+                    {
+                        if validate_spec_target(0, &vname).is_ok() {
+                            victims.push((k.tick, 0, Some(vname)));
+                            used_name = true;
+                        }
+                    }
+                }
+                if victims.is_empty() {
+                    warnings.push(format!(
+                        "{ctx}: camVictim enabled but no kill has a victimSlot or usable victim name; victim POV replay skipped"
+                    ));
+                } else {
+                    if used_name {
+                        warnings.push(format!(
+                            "{ctx}: camVictim uses victim display names because kills lack victimSlot; targeting falls back to sanitized names"
+                        ));
+                    }
+                    let last = victims.last().expect("victims is not empty").clone();
+                    let victims_json: Vec<Value> = victims
+                        .iter()
+                        .map(|(tick, slot, vname)| {
+                            let mut v = json!({ "kill": tick, "slot": slot });
+                            if let Some(n) = vname {
+                                v["name"] = json!(n);
+                            }
+                            v
+                        })
+                        .collect();
+                    cine_val = Some(json!({
+                        "kill": last.0,
+                        "victimSlot": if last.1 > 0 { json!(last.1) } else { Value::Null },
+                        "victims": victims_json,
+                        "orbitXml": Value::Null,
+                        "orbitEnd": Value::Null,
+                    }));
+                }
+            }
+
+            // per-clip voice chat mask; explicit "none"/"all" need no roster, team/enemy use roster[]
+            let mut effective_voice_mode = "none".to_string();
+            let mut clip_voice: Option<(i64, i64)> = None;
+            if let Some(mode) = e.voice.as_deref() {
+                let (mask, eff, warn) = resolve_voice(mode, &job.player, &job.roster);
+                clip_voice = Some(mask);
+                effective_voice_mode = eff.to_string();
+                if let Some(w) = warn {
+                    warnings.push(format!("{ctx}: {w}"));
+                }
+            } else if job_voice_any {
+                clip_voice = Some((0, 0));
+            }
+
+            // post-round reaction tail (voiceTail) from optional endsRound/respawn/nextStart metadata
+            let mut tail_val: Option<Value> = None;
+            if e.voice_tail == Some(true) {
+                if effective_voice_mode == "none" {
+                    warnings.push(format!(
+                        "{ctx}: voiceTail has no effect while voice is \"none\"; reaction tail skipped"
+                    ));
+                } else {
+                    match (clip.ends_round, clip.respawn) {
+                        (Some(true), Some(respawn)) => {
+                            let from = respawn as i64 + 64;
+                            let tail_secs = clip.tail_secs.unwrap_or(4).clamp(1, 12) as i64;
+                            let mut to = from + tail_secs * 64;
+                            if let Some(next) = clip.next_start {
+                                to = to.min(next as i64 - 8);
+                            }
+                            if to - from >= 64 {
+                                tail_val = Some(json!({ "from": from as u32, "to": to as u32 }));
+                            } else {
+                                warnings.push(format!(
+                                    "{ctx}: voiceTail window is empty after nextStart clamp; reaction tail skipped"
+                                ));
+                            }
+                        }
+                        _ => warnings.push(format!(
+                            "{ctx}: voiceTail enabled but clip lacks endsRound/respawn metadata; reaction tail skipped"
+                        )),
+                    }
+                }
+            }
+
             let index = clips_json.len();
-            clips_json.push(json!({
+            let mut clip_json = json!({
                 "accountId": account_id,
                 "name": name.clone(),
                 "round": clip.round,
@@ -308,14 +590,27 @@ pub fn build_engine_job(
                 "end": clip.end_tick,
                 "slot": slot,
                 "killTicks": kill_ticks,
-                "hits": [],
-                "hsTicks": [],
-                "shotTicks": [],
+                "hits": hits_json,
+                "hsTicks": hs_ticks,
+                "shotTicks": shot_ticks,
                 "drops": [],
                 "demo": play_path.clone(),
                 "night": false,
                 "clean": false,
-            }));
+            });
+            if !fx.is_empty() {
+                clip_json["fx"] = Value::Object(fx);
+            }
+            if let Some(cine) = cine_val {
+                clip_json["cine"] = cine;
+            }
+            if let Some(tail) = tail_val {
+                clip_json["tail"] = tail;
+            }
+            if let Some((lo, hi)) = clip_voice {
+                clip_json["voice"] = json!([lo, hi]);
+            }
+            clips_json.push(clip_json);
             clip_refs.push(ClipRef {
                 job_id: job.id.clone(),
                 clip_id: clip.id.clone(),
@@ -377,7 +672,7 @@ pub fn build_engine_job(
         "ultra": false,
     });
 
-    Ok(MappedJob { job: job_json, clips: clip_refs, parts_dir })
+    Ok(MappedJob { job: job_json, clips: clip_refs, parts_dir, warnings })
 }
 
 // Normalize slashes and collapse `.`/`..` lexically (used by pure path helpers and tests).
@@ -702,6 +997,208 @@ mod tests {
         assert_eq!(relative_inside_csgo(csgo, "/home/me/x.dem"), None);
         assert_eq!(relative_inside_csgo(csgo, "/opt/cs2/game/csgo2/x.dem"), None);
         assert_eq!(relative_inside_csgo(csgo, "/opt/cs2/game/csgo/../other/x.dem"), None);
+    }
+
+    fn demos_for(req: &RecordingRequest) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        for (i, job) in req.jobs.iter().enumerate() {
+            map.insert(job.demo_path.clone(), format!("demos/demo-{i}"));
+        }
+        map
+    }
+
+    #[test]
+    fn default_and_invalid_presets_keep_parity_clip_shape() {
+        let mut req = sample_request();
+        req.jobs[0].clips[0].preset = None;
+        req.jobs[0].clips[1].preset = Some(json!({
+            "id": "bad",
+            "effects": { "hud": "cinema", "fov": 59, "slowmo": "yes", "mirv_cmd": "quit", "unknown": true }
+        }));
+        req.jobs[1].clips[0].preset = Some(json!({ "id": "pov-only", "effects": {} }));
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        assert!(mapped.warnings.is_empty(), "{:?}", mapped.warnings);
+        let clips = mapped.job["clips"].as_array().unwrap();
+        for idx in 0..3 {
+            assert!(clips[idx].get("fx").is_none(), "clip {idx} must not get overrides");
+            assert!(clips[idx].get("cine").is_none());
+            assert!(clips[idx].get("tail").is_none());
+            assert!(clips[idx].get("voice").is_none());
+            assert_eq!(clips[idx]["hits"], json!([]));
+            assert_eq!(clips[idx]["hsTicks"], json!([]));
+            assert_eq!(clips[idx]["shotTicks"], json!([]));
+        }
+        assert_eq!(mapped.job["slowmo"], false);
+        assert_eq!(mapped.job["damage"], false);
+        assert_eq!(mapped.job["keys"], false);
+        assert_eq!(mapped.job["replayVoice"], false);
+        assert_eq!(mapped.job["replayMark"], false);
+        assert_eq!(mapped.job["killFlash"], false);
+        assert_eq!(mapped.job["hsZoom"], false);
+        assert_eq!(mapped.job["editFx"], false);
+        assert_eq!(mapped.job["fixDemo"], false);
+        assert_eq!(mapped.job["autoStart"], true);
+    }
+
+    #[test]
+    fn maps_every_whitelisted_effect_to_clip_fx_and_metadata() {
+        let mut req = sample_request();
+        req.jobs[0].clips[0].preset = Some(json!({
+            "id": "frag-pop",
+            "effects": {
+                "slowmo": true, "damage": true, "xray": false, "hud": "killfeed",
+                "keys": true, "killFlash": true, "flashColor": "gold",
+                "hsZoom": true, "editFx": true, "fov": 110
+            }
+        }));
+        req.jobs[0].clips[0].kills = Some(vec![KillSpec {
+            tick: 1200,
+            victim: Some("V".into()),
+            victim_steamid: None,
+            victim_slot: Some(5),
+            headshot: Some(true),
+        }]);
+        req.jobs[0].clips[0].hits = Some(vec![HitSpec { tick: 1190, dmg: 42, head: true }]);
+        req.jobs[0].clips[0].shot_ticks = Some(vec![1180, 1190]);
+
+        req.jobs[0].clips[1].preset = Some(json!({
+            "id": "victim-pov",
+            "effects": { "camVictim": true, "replayMark": true, "replayVoice": true }
+        }));
+        req.jobs[0].clips[1].kills = Some(vec![
+            KillSpec { tick: 3200, victim: Some("Victim A".into()), victim_steamid: None, victim_slot: Some(7), headshot: Some(false) },
+            KillSpec { tick: 3500, victim: Some("Victim B".into()), victim_steamid: None, victim_slot: Some(8), headshot: Some(false) },
+        ]);
+
+        req.jobs[1].clips[0].preset = Some(json!({
+            "id": "custom",
+            "effects": { "killFlash": true, "flashColor": "white", "slowmo": true }
+        }));
+
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        let clips = mapped.job["clips"].as_array().unwrap();
+        let fx0 = clips[0]["fx"].as_object().unwrap();
+        assert_eq!(fx0["slowmo"], true);
+        assert_eq!(fx0["damage"], true);
+        assert_eq!(fx0["xray"], false);
+        assert_eq!(fx0["hud"], "killfeed");
+        assert_eq!(fx0["keys"], true);
+        assert_eq!(fx0["killFlash"], true);
+        assert_eq!(fx0["flashColor"], "gold");
+        assert_eq!(fx0["hsZoom"], true);
+        assert_eq!(fx0["editFx"], true);
+        assert_eq!(fx0["fov"], 110);
+        assert_eq!(clips[0]["hsTicks"], json!([1200]));
+        assert_eq!(clips[0]["hits"], json!([{ "tick": 1190, "dmg": 42, "head": true }]));
+        assert_eq!(clips[0]["shotTicks"], json!([1180, 1190]));
+
+        let fx1 = clips[1]["fx"].as_object().unwrap();
+        assert_eq!(fx1["replayMark"], true);
+        assert_eq!(fx1["replayVoice"], true);
+        assert_eq!(clips[1]["cine"], json!({
+            "kill": 3500,
+            "victimSlot": 8,
+            "victims": [
+                { "kill": 3200, "slot": 7 },
+                { "kill": 3500, "slot": 8 }
+            ],
+            "orbitXml": null,
+            "orbitEnd": null
+        }));
+
+        let fx2 = clips[2]["fx"].as_object().unwrap();
+        assert_eq!(fx2["killFlash"], true);
+        assert_eq!(fx2["flashColor"], "white");
+        assert_eq!(fx2["slowmo"], true);
+        assert!(mapped.warnings.is_empty(), "{:?}", mapped.warnings);
+        // job-wide parity defaults stay untouched; per-clip overrides carry the preset
+        assert_eq!(mapped.job["slowmo"], false);
+        assert_eq!(mapped.job["hud"], "killfeed");
+    }
+
+    #[test]
+    fn cam_victim_falls_back_to_sanitized_name_or_warns_when_missing() {
+        let mut req = sample_request();
+        req.jobs[0].clips[0].preset = Some(json!({ "effects": { "camVictim": true, "replayMark": true } }));
+        req.jobs[0].clips[0].kills = Some(vec![KillSpec {
+            tick: 1200,
+            victim: Some("  Bad\"Name;\r\n  ".into()),
+            victim_steamid: None,
+            victim_slot: None,
+            headshot: Some(false),
+        }]);
+        req.jobs[0].clips[1].preset = Some(json!({ "effects": { "camVictim": true } }));
+        req.jobs[0].clips[1].kills = Some(vec![]);
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        let clips = mapped.job["clips"].as_array().unwrap();
+        assert_eq!(clips[0]["cine"]["victimSlot"], Value::Null);
+        assert_eq!(clips[0]["cine"]["victims"][0], json!({ "kill": 1200, "slot": 0, "name": "BadName" }));
+        assert!(clips[1].get("cine").is_none());
+        assert!(mapped.warnings.iter().any(|w| w.contains("display names")), "{:?}", mapped.warnings);
+        assert!(mapped.warnings.iter().any(|w| w.contains("victim POV replay skipped")), "{:?}", mapped.warnings);
+    }
+
+    #[test]
+    fn maps_voice_masks_and_voice_tail_per_clip() {
+        let mut req = sample_request();
+        req.jobs[0].player.steamid = Some("76561198000000000".into());
+        req.jobs[0].player.account_id = Some(123);
+        req.jobs[0].roster = vec![
+            RosterMember { steamid: Some("76561198000000000".into()), account_id: Some(123), slot: Some(3), team: Some(2) },
+            RosterMember { steamid: None, account_id: Some(124), slot: Some(4), team: Some(2) },
+            RosterMember { steamid: None, account_id: Some(125), slot: Some(5), team: Some(3) },
+        ];
+        req.jobs[0].clips[0].preset = Some(json!({ "effects": { "voice": "team", "voiceTail": true } }));
+        req.jobs[0].clips[0].ends_round = Some(true);
+        req.jobs[0].clips[0].respawn = Some(3000);
+        req.jobs[0].clips[0].next_start = Some(3400);
+        req.jobs[0].clips[0].tail_secs = Some(2);
+        req.jobs[0].clips[1].preset = Some(json!({ "effects": { "voice": "enemy" } }));
+        req.jobs[1].clips[0].preset = Some(json!({ "effects": { "voice": "all" } }));
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        let clips = mapped.job["clips"].as_array().unwrap();
+        assert_eq!(clips[0]["voice"], json!([(1 << 2) | (1 << 3), 0]));
+        assert_eq!(clips[0]["tail"], json!({ "from": 3064, "to": 3192 }));
+        assert_eq!(clips[1]["voice"], json!([1 << 4, 0]));
+        assert_eq!(clips[2]["voice"], json!([-1, -1]));
+        assert!(mapped.warnings.is_empty(), "{:?}", mapped.warnings);
+    }
+
+    #[test]
+    fn voice_team_without_roster_and_voice_tail_without_voice_warn_and_skip() {
+        let mut req = sample_request();
+        req.jobs[0].clips[0].preset = Some(json!({ "effects": { "voice": "team", "voiceTail": true } }));
+        req.jobs[0].clips[0].ends_round = Some(true);
+        req.jobs[0].clips[0].respawn = Some(3000);
+        req.jobs[0].clips[1].preset = Some(json!({ "effects": { "voice": "all", "voiceTail": true } }));
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        let clips = mapped.job["clips"].as_array().unwrap();
+        assert_eq!(clips[0]["voice"], json!([0, 0]));
+        assert!(clips[0].get("tail").is_none());
+        assert!(clips[1].get("tail").is_none());
+        assert!(mapped.warnings.iter().any(|w| w.contains("needs roster")), "{:?}", mapped.warnings);
+        assert!(mapped.warnings.iter().any(|w| w.contains("voiceTail enabled but clip lacks endsRound/respawn")), "{:?}", mapped.warnings);
+    }
+
+    #[test]
+    fn per_clip_presets_keep_flattened_order_and_ref_association() {
+        let mut req = sample_request();
+        req.jobs[0].clips[0].preset = Some(json!({ "effects": { "slowmo": true } }));
+        req.jobs[0].clips[1].preset = Some(json!({ "effects": { "hud": "killfeed" } }));
+        req.jobs[1].clips[0].preset = Some(json!({ "effects": { "hsZoom": true, "fov": 80 } }));
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        let want_refs: [(&str, &str, usize); 3] = [
+            ("job-1", "clip-a", 0),
+            ("job-1", "clip-b", 1),
+            ("job-2", "clip-c", 2),
+        ];
+        for (c, (job, clip, idx)) in mapped.clips.iter().zip(want_refs) {
+            assert_eq!((c.job_id.as_str(), c.clip_id.as_str(), c.index), (job, clip, idx));
+            assert_eq!(mapped.job["clips"][idx]["demo"], if idx < 2 { "demos/demo-0" } else { "demos/demo-1" });
+        }
+        assert_eq!(mapped.job["clips"][0]["fx"], json!({ "slowmo": true }));
+        assert_eq!(mapped.job["clips"][1]["fx"], json!({ "hud": "killfeed" }));
+        assert_eq!(mapped.job["clips"][2]["fx"], json!({ "hsZoom": true, "fov": 80 }));
     }
 
     #[test]

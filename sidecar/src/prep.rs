@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::request::{
     self, ClipRef, RecordingRequest,
@@ -180,15 +180,192 @@ fn prepare_run_inner(req: &RecordingRequest, temp: &mut TempCleanup) -> Result<P
     }
 
     let stamp = request::sanitize_stamp(&req.run_id);
-    let mapped = request::build_engine_job(req, &demos, &stamp)?;
+    let mut mapped = request::build_engine_job(req, &demos, &stamp)?;
+    let mut warnings = std::mem::take(&mut mapped.warnings);
+    apply_pov_fallback(req, &mut mapped.job, &mut warnings);
+    prepare_hud_frames(req, &mut mapped.job, &mut warnings);
     Ok(PreparedRun {
         run_id: req.run_id.clone(),
         job_json: mapped.job,
         clips: mapped.clips,
         parts_dir: mapped.parts_dir,
         temp: TempCleanup::default(),
-        warnings: Vec::new(),
+        warnings,
     })
+}
+
+fn clip_mut(job: &mut Value, idx: usize) -> Option<&mut Value> {
+    job.get_mut("clips")?.as_array_mut()?.get_mut(idx)
+}
+
+fn set_clip_fx(clip: &mut Value, key: &str, value: Value) {
+    let Some(obj) = clip.as_object_mut() else { return };
+    let fx = obj.entry("fx".to_string()).or_insert_with(|| json!({}));
+    if !fx.is_object() {
+        *fx = json!({});
+    }
+    if let Some(f) = fx.as_object_mut() {
+        f.insert(key.to_string(), value);
+    }
+}
+
+fn effective_hud(job: &Value, idx: usize) -> String {
+    job["clips"][idx]["fx"]["hud"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| job["hud"].as_str().unwrap_or("full").to_string())
+}
+
+fn effective_keys(job: &Value, idx: usize) -> bool {
+    job["clips"][idx]["fx"]["keys"]
+        .as_bool()
+        .unwrap_or_else(|| job["keys"].as_bool().unwrap_or(false))
+}
+
+fn fallback_hud_keys(job: &mut Value, idx: usize) {
+    let hud = effective_hud(job, idx);
+    let keys = effective_keys(job, idx);
+    if let Some(clip) = clip_mut(job, idx) {
+        if hud == "match" {
+            set_clip_fx(clip, "hud", json!("full"));
+        }
+        if keys {
+            set_clip_fx(clip, "keys", json!(false));
+        }
+    }
+}
+
+// "As in game" HUD needs the patched HLAE hook; never download it. Degrade to full HUD with a warning.
+fn apply_pov_fallback(req: &RecordingRequest, job: &mut Value, warnings: &mut Vec<String>) {
+    if clipforge_core::rec::pov::available() {
+        return;
+    }
+    let mut idx = 0usize;
+    for rj in &req.jobs {
+        for rc in &rj.clips {
+            if effective_hud(job, idx) == "game" {
+                warnings.push(format!(
+                    "job {} clip {}: hud \"game\" needs the patched HLAE hook with mirv_pov (pov/AfxHookSource2.dll); falling back to \"full\" HUD",
+                    rj.id, rc.id
+                ));
+                if let Some(clip) = clip_mut(job, idx) {
+                    set_clip_fx(clip, "hud", json!("full"));
+                }
+            }
+            idx += 1;
+        }
+    }
+    // no clip uses the game HUD hook anymore: keep the job-wide baseline away from it too
+    if job["hud"].as_str() == Some("game") {
+        job["hud"] = json!("full");
+    }
+}
+
+// Clips with match HUD or the keys overlay need frames from scripts/hud.cjs (optional Node/parser helper).
+// If the helper is missing or fails, fall back explicitly instead of silently recording the wrong HUD.
+fn prepare_hud_frames(req: &RecordingRequest, job: &mut Value, warnings: &mut Vec<String>) {
+    let width = req.hlae.width;
+    let height = req.hlae.height;
+    let work = Path::new(req.work_dir.trim())
+        .join(".clipforge_tmp")
+        .join(request::sanitize_stamp(&req.run_id));
+    let mut base = 0usize;
+    for rj in &req.jobs {
+        let count = rj.clips.len();
+        let start_idx = base;
+        base += count;
+        let needing: Vec<usize> = (start_idx..start_idx + count)
+            .filter(|&i| effective_hud(job, i) == "match" || effective_keys(job, i))
+            .collect();
+        if needing.is_empty() {
+            continue;
+        }
+        let steamid = rj.player.steamid.as_deref().unwrap_or("").trim().to_string();
+        let mut failure: Option<String> = None;
+        let mut states: Vec<Value> = Vec::new();
+        if steamid.is_empty() {
+            failure = Some("player.steamid is missing".into());
+        } else {
+            let mut modes: Vec<&str> = Vec::new();
+            if needing.iter().any(|&i| effective_hud(job, i) == "match") {
+                modes.push("hud");
+            }
+            if needing.iter().any(|&i| effective_keys(job, i)) {
+                modes.push("keys");
+            }
+            let ranges: Vec<[u32; 2]> = needing
+                .iter()
+                .map(|&i| {
+                    let c = &rj.clips[i - start_idx];
+                    [c.start_tick, c.end_tick]
+                })
+                .collect();
+            let ranges_json = serde_json::to_string(&ranges).unwrap_or_else(|_| "[]".into());
+            match clipforge_core::rec::render::parse_hud(
+                rj.demo_path.clone(),
+                steamid,
+                ranges_json,
+                Some(modes.join(",")),
+            ) {
+                Ok(raw) => match serde_json::from_str::<Vec<Value>>(&raw) {
+                    Ok(v) if v.len() >= needing.len() => states = v,
+                    Ok(v) => {
+                        failure = Some(format!(
+                            "HUD helper returned {} states for {} clips",
+                            v.len(),
+                            needing.len()
+                        ));
+                    }
+                    Err(e) => failure = Some(format!("HUD response parse failed: {e}")),
+                },
+                Err(e) => failure = Some(e.trim().to_string()),
+            }
+        }
+        if let Some(reason) = failure {
+            warnings.push(format!(
+                "job {}: HUD/keys helper unavailable or failed ({reason}); falling back from match HUD to full HUD and disabling keys for {} clip(s)",
+                rj.id,
+                needing.len()
+            ));
+            for &i in &needing {
+                fallback_hud_keys(job, i);
+            }
+            continue;
+        }
+        for (k, &i) in needing.iter().enumerate() {
+            let rel = i - start_idx;
+            let clip_spec = &rj.clips[rel];
+            let mut state = states.get(k).cloned().unwrap_or(Value::Null);
+            let hud = effective_hud(job, i);
+            let keys = effective_keys(job, i);
+            if !keys {
+                if let Some(o) = state.as_object_mut() {
+                    o.insert("keys".into(), Value::Null);
+                }
+            }
+            let dir = work.join(format!("hud_{i}"));
+            let _ = fs::remove_dir_all(&dir);
+            let end = Some(clip_spec.end_tick.saturating_sub(clip_spec.start_tick) as f64 / 64.0);
+            let panels = hud == "match";
+            if let Err(err) = clipforge_core::hud::render_frames(
+                &state,
+                clip_spec.start_tick as i64,
+                width,
+                height,
+                &dir,
+                end,
+                panels,
+                &|| false,
+            ) {
+                warnings.push(format!(
+                    "job {} clip {}: HUD frame rendering failed ({err}); falling back from match HUD to full HUD and disabling keys",
+                    rj.id, clip_spec.id
+                ));
+                let _ = fs::remove_dir_all(&dir);
+                fallback_hud_keys(job, i);
+            }
+        }
+    }
 }
 
 // Applies request-specific helper paths to core globals; all are optional and never required for POV.
@@ -235,7 +412,6 @@ pub fn configure_core_helpers(req: &RecordingRequest) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -417,6 +593,44 @@ mod tests {
         let err = prepare_run(&req).err().expect("must fail");
         assert!(err.contains("demo not found"), "{err}");
         let _ = fs::remove_dir_all(&env.root);
+    }
+
+    #[test]
+    fn hud_helper_fallback_sets_full_hud_disables_keys_and_warns() {
+        let req: RecordingRequest = serde_json::from_value(json!({
+            "runId": "hud-fallback",
+            "workDir": "/tmp/w",
+            "hlae": { "exe": "h", "dir": "d", "width": 1280, "height": 960, "fps": 60 },
+            "ffmpeg": { "path": "f" },
+            "cs2": { "dir": "c" },
+            "jobs": [{
+                "id": "job-1",
+                "demoPath": "x.dem",
+                "player": { "name": "A", "slot": 1 },
+                "clips": [
+                    { "id": "clip-a", "round": 1, "startTick": 10, "endTick": 20,
+                      "preset": { "effects": { "hud": "match", "keys": true } } },
+                    { "id": "clip-b", "round": 2, "startTick": 30, "endTick": 40,
+                      "preset": { "effects": { "hud": "killfeed" } } }
+                ]
+            }]
+        }))
+        .unwrap();
+        // missing player.steamid forces the helper-failure path without spawning Node
+        let mut job = json!({
+            "hud": "full", "keys": false,
+            "clips": [
+                { "fx": { "hud": "match", "keys": true } },
+                { "fx": { "hud": "killfeed" } }
+            ]
+        });
+        let mut warnings = Vec::new();
+        prepare_hud_frames(&req, &mut job, &mut warnings);
+        assert_eq!(job["clips"][0]["fx"]["hud"], "full");
+        assert_eq!(job["clips"][0]["fx"]["keys"], false);
+        assert_eq!(job["clips"][1]["fx"]["hud"], "killfeed");
+        assert!(job["clips"][1]["fx"].get("keys").is_none());
+        assert!(warnings.iter().any(|w| w.contains("HUD/keys helper unavailable or failed")), "{warnings:?}");
     }
 
     #[test]

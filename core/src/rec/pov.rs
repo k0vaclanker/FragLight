@@ -24,6 +24,11 @@ fn bundled_dll() -> PathBuf {
         .join("AfxHookSource2.dll")
 }
 
+/// Whether a mirv_pov-capable HLAE hook is available locally (no download).
+pub fn available() -> bool {
+    bundled_dll().is_file()
+}
+
 fn own_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join("clipforge").join("hlae-pov")

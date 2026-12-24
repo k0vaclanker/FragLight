@@ -2,6 +2,7 @@
 //! Protocol: newline-delimited JSON requests on stdin, responses/events on stdout, diagnostics on stderr.
 //! No network, no auto-download/update: HLAE/FFmpeg/CS2 paths are supplied by the caller.
 mod prep;
+mod preset;
 mod protocol;
 mod request;
 
@@ -321,11 +322,14 @@ fn start_record(state: &AppState, req: &Request) -> Outcome {
         }
     }
 
+    // Configure optional helpers (node/parser/pov/ffmpeg globals) before prepare_run, which may render
+    // per-clip HUD frames through them when a preset asks for match HUD or the keys overlay.
+    let helper_warnings = prep::configure_core_helpers(&recording);
     let mut prepared = match prep::prepare_run(&recording) {
         Ok(p) => p,
         Err(e) => return Outcome::response(protocol::err(id, "start_failed", &e)),
     };
-    prepared.warnings.extend(prep::configure_core_helpers(&recording));
+    prepared.warnings.extend(helper_warnings);
 
     let PreparedRun { run_id, job_json, clips, parts_dir, temp: temp_cleanup, warnings: prep_warnings } =
         prepared;
@@ -525,6 +529,7 @@ mod tests {
             include_str!("protocol.rs"),
             include_str!("request.rs"),
             include_str!("prep.rs"),
+            include_str!("preset.rs"),
         ];
         let forbidden = [
             "ensure_hlae",
