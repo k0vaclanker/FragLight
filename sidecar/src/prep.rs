@@ -203,6 +203,29 @@ fn clip_mut(job: &mut Value, idx: usize) -> Option<&mut Value> {
     job.get_mut("clips")?.as_array_mut()?.get_mut(idx)
 }
 
+// Maps request-flat clip indexes to their position in the engine job's recording-ordered clips.
+// Clips carry `partIndex` from the pass planner; synthetic/legacy jobs without it fall back to
+// the array position (identity mapping, preserving old behavior).
+fn flat_clip_positions(job: &Value, flat_count: usize) -> Vec<usize> {
+    let mut pos: Vec<Option<usize>> = vec![None; flat_count];
+    if let Some(clips) = job.get("clips").and_then(Value::as_array) {
+        for (idx, clip) in clips.iter().enumerate() {
+            let flat = clip
+                .get("partIndex")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(idx);
+            if flat < flat_count && pos[flat].is_none() {
+                pos[flat] = Some(idx);
+            }
+        }
+    }
+    pos.into_iter()
+        .enumerate()
+        .map(|(flat, p)| p.unwrap_or(flat))
+        .collect()
+}
+
 fn set_clip_fx(clip: &mut Value, key: &str, value: Value) {
     let Some(obj) = clip.as_object_mut() else {
         return;
@@ -229,10 +252,11 @@ fn effective_keys(job: &Value, idx: usize) -> bool {
         .unwrap_or_else(|| job["keys"].as_bool().unwrap_or(false))
 }
 
-fn fallback_hud_keys(job: &mut Value, idx: usize) {
-    let hud = effective_hud(job, idx);
-    let keys = effective_keys(job, idx);
-    if let Some(clip) = clip_mut(job, idx) {
+fn fallback_hud_keys(job: &mut Value, positions: &[usize], flat: usize) {
+    let pos = positions.get(flat).copied().unwrap_or(flat);
+    let hud = effective_hud(job, pos);
+    let keys = effective_keys(job, pos);
+    if let Some(clip) = clip_mut(job, pos) {
         if hud == "match" {
             set_clip_fx(clip, "hud", json!("full"));
         }
@@ -247,15 +271,18 @@ fn apply_pov_fallback(req: &RecordingRequest, job: &mut Value, warnings: &mut Ve
     if clipforge_core::rec::pov::available() {
         return;
     }
+    let flat_count = req.jobs.iter().map(|j| j.clips.len()).sum::<usize>();
+    let positions = flat_clip_positions(job, flat_count);
     let mut idx = 0usize;
     for rj in &req.jobs {
         for rc in &rj.clips {
-            if effective_hud(job, idx) == "game" {
+            let pos = positions.get(idx).copied().unwrap_or(idx);
+            if effective_hud(job, pos) == "game" {
                 warnings.push(format!(
                     "job {} clip {}: hud \"game\" needs the patched HLAE hook with mirv_pov (pov/AfxHookSource2.dll); falling back to \"full\" HUD",
                     rj.id, rc.id
                 ));
-                if let Some(clip) = clip_mut(job, idx) {
+                if let Some(clip) = clip_mut(job, pos) {
                     set_clip_fx(clip, "hud", json!("full"));
                 }
             }
@@ -273,6 +300,8 @@ fn apply_pov_fallback(req: &RecordingRequest, job: &mut Value, warnings: &mut Ve
 fn prepare_hud_frames(req: &RecordingRequest, job: &mut Value, warnings: &mut Vec<String>) {
     let width = req.hlae.width;
     let height = req.hlae.height;
+    let flat_count = req.jobs.iter().map(|j| j.clips.len()).sum::<usize>();
+    let positions = flat_clip_positions(job, flat_count);
     let work = Path::new(req.work_dir.trim())
         .join(".clipforge_tmp")
         .join(request::sanitize_stamp(&req.run_id));
@@ -282,7 +311,10 @@ fn prepare_hud_frames(req: &RecordingRequest, job: &mut Value, warnings: &mut Ve
         let start_idx = base;
         base += count;
         let needing: Vec<usize> = (start_idx..start_idx + count)
-            .filter(|&i| effective_hud(job, i) == "match" || effective_keys(job, i))
+            .filter(|&i| {
+                let pos = positions.get(i).copied().unwrap_or(i);
+                effective_hud(job, pos) == "match" || effective_keys(job, pos)
+            })
             .collect();
         if needing.is_empty() {
             continue;
@@ -300,10 +332,16 @@ fn prepare_hud_frames(req: &RecordingRequest, job: &mut Value, warnings: &mut Ve
             failure = Some("player.steamid is missing".into());
         } else {
             let mut modes: Vec<&str> = Vec::new();
-            if needing.iter().any(|&i| effective_hud(job, i) == "match") {
+            if needing.iter().any(|&i| {
+                let pos = positions.get(i).copied().unwrap_or(i);
+                effective_hud(job, pos) == "match"
+            }) {
                 modes.push("hud");
             }
-            if needing.iter().any(|&i| effective_keys(job, i)) {
+            if needing.iter().any(|&i| {
+                let pos = positions.get(i).copied().unwrap_or(i);
+                effective_keys(job, pos)
+            }) {
                 modes.push("keys");
             }
             let ranges: Vec<[u32; 2]> = needing
@@ -341,19 +379,21 @@ fn prepare_hud_frames(req: &RecordingRequest, job: &mut Value, warnings: &mut Ve
                 needing.len()
             ));
             for &i in &needing {
-                fallback_hud_keys(job, i);
+                fallback_hud_keys(job, &positions, i);
             }
             continue;
         }
         for (k, &i) in needing.iter().enumerate() {
             let rel = i - start_idx;
             let clip_spec = &rj.clips[rel];
+            let pos = positions.get(i).copied().unwrap_or(i);
             let mut state = states.get(k).cloned().unwrap_or(Value::Null);
-            let hud = effective_hud(job, i);
-            let keys = effective_keys(job, i);
+            let hud = effective_hud(job, pos);
+            let keys = effective_keys(job, pos);
             if !keys && let Some(o) = state.as_object_mut() {
                 o.insert("keys".into(), Value::Null);
             }
+            // HUD frames are named by request-flat index; core reads them via clip.partIndex.
             let dir = work.join(format!("hud_{i}"));
             let _ = fs::remove_dir_all(&dir);
             let end = Some(clip_spec.end_tick.saturating_sub(clip_spec.start_tick) as f64 / 64.0);
@@ -373,7 +413,7 @@ fn prepare_hud_frames(req: &RecordingRequest, job: &mut Value, warnings: &mut Ve
                     rj.id, clip_spec.id
                 ));
                 let _ = fs::remove_dir_all(&dir);
-                fallback_hud_keys(job, i);
+                fallback_hud_keys(job, &positions, i);
             }
         }
     }
@@ -692,6 +732,112 @@ mod tests {
                 .any(|w| w.contains("HUD/keys helper unavailable or failed")),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn hud_fallback_uses_part_index_after_planner_reorder() {
+        let req: RecordingRequest = serde_json::from_value(json!({
+            "runId": "hud-reorder",
+            "workDir": "/tmp/w",
+            "hlae": { "exe": "h", "dir": "d", "width": 1280, "height": 960, "fps": 60 },
+            "ffmpeg": { "path": "f" },
+            "cs2": { "dir": "c" },
+            "jobs": [{
+                "id": "job-1",
+                "demoPath": "x.dem",
+                "player": { "name": "A", "slot": 1 },
+                "clips": [
+                    { "id": "clip-a", "round": 1, "startTick": 10, "endTick": 20,
+                      "preset": { "effects": { "hud": "match", "keys": true } } },
+                    { "id": "clip-b", "round": 2, "startTick": 30, "endTick": 40,
+                      "preset": { "effects": { "hud": "killfeed" } } }
+                ]
+            }]
+        }))
+        .unwrap();
+        // recording order is reordered by the pass planner: flat 1 first, then flat 0
+        let mut job = json!({
+            "hud": "full", "keys": false,
+            "clips": [
+                { "partIndex": 1, "fx": { "hud": "killfeed" } },
+                { "partIndex": 0, "fx": { "hud": "match", "keys": true } }
+            ]
+        });
+        let mut warnings = Vec::new();
+        prepare_hud_frames(&req, &mut job, &mut warnings);
+        assert_eq!(job["clips"][0]["fx"]["hud"], "killfeed");
+        assert!(job["clips"][0]["fx"].get("keys").is_none());
+        assert_eq!(job["clips"][1]["fx"]["hud"], "full");
+        assert_eq!(job["clips"][1]["fx"]["keys"], false);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("HUD/keys helper unavailable or failed")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn prepared_run_plans_passes_keeps_flat_association_and_cleans_temp_links() {
+        let env = Env::new("planner");
+        let mut req: RecordingRequest = serde_json::from_value(env.request_json()).unwrap();
+        // overlap two same-demo clips requested out of start order; clip-a keeps a camera fallback warning
+        req.jobs[0].clips[0].start_tick = 3000;
+        req.jobs[0].clips[0].end_tick = 5000;
+        req.jobs[0].clips[1].start_tick = 3500;
+        req.jobs[0].clips[1].end_tick = 4500;
+        req.jobs[0].clips[0].preset = Some(json!({
+            "id": "death-orbit",
+            "camera": { "mode": "orbit", "anchor": "last-kill", "target": "victim" }
+        }));
+        let mut prepared = prepare_run(&req).unwrap();
+        let clips = prepared.job_json["clips"].as_array().unwrap();
+        assert_eq!(clips.len(), 3);
+        // clip-a (flat 0, pass 0) then clip-b (flat 1, pass 1 overlap), then outside demo clip-c (flat 2, pass 2)
+        assert_eq!(clips[0]["partIndex"], 0);
+        assert_eq!(clips[0]["pass"], 0);
+        assert!(clips[0].get("inserts").is_none());
+        assert_eq!(clips[1]["partIndex"], 1);
+        assert_eq!(clips[1]["pass"], 1);
+        assert_eq!(clips[1]["splitReason"], "overlap");
+        assert_eq!(clips[2]["partIndex"], 2);
+        assert_eq!(clips[2]["pass"], 2);
+        // result refs stay request-flat and camera metadata stays associated with clip-a
+        assert_eq!(
+            prepared.clips.iter().map(|c| c.index).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(prepared.clips[0].clip_id, "clip-a");
+        assert!(prepared.clips[0].camera.is_some());
+        assert_eq!(prepared.clips[0].pass, Some(0));
+        assert_eq!(prepared.clips[1].clip_id, "clip-b");
+        assert!(prepared.clips[1].camera.is_none());
+        assert_eq!(prepared.clips[1].split_reason.as_deref(), Some("overlap"));
+        assert_eq!(prepared.clips[2].pass, Some(2));
+        assert!(
+            prepared.warnings.iter().any(|w| w.contains("pass planner")
+                && w.contains("clip-b")
+                && w.contains("overlap")),
+            "{:?}",
+            prepared.warnings
+        );
+        assert!(
+            prepared
+                .warnings
+                .iter()
+                .any(|w| w.contains("job-1 clip clip-a") && w.contains("falling back to POV")),
+            "{:?}",
+            prepared.warnings
+        );
+        // temp demo link and cleanup behavior unchanged after planning
+        assert_eq!(prepared.temp.files.len(), 1);
+        let linked = prepared.temp.files[0].clone();
+        assert!(linked.is_file());
+        cleanup_temp(&mut prepared.temp);
+        assert!(!linked.exists());
+        assert!(!env.csgo_dir.join("demolab_tmp").exists());
+        assert!(env.inside_demo.exists());
+        let _ = fs::remove_dir_all(&env.root);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! No network, no auto-download/update: HLAE/FFmpeg/CS2 paths are supplied by the caller.
 #![recursion_limit = "256"]
 mod camera;
+mod planner;
 mod prep;
 mod preset;
 mod protocol;
@@ -199,6 +200,32 @@ enum Terminal {
     Error(String),
 }
 
+// Builds the `record.done` clip entries in flattened request order. Files are looked up by the
+// request flat index (`parts/part_NN.mp4`), which core maps from each clip's explicit `partIndex`
+// even when the pass planner reordered or split recording passes.
+fn collect_done_clips(parts_dir: &str, clips: &[request::ClipRef]) -> (Vec<Value>, Vec<String>) {
+    let mut entries = Vec::with_capacity(clips.len());
+    let mut missing = Vec::new();
+    for c in clips {
+        let path = std::path::Path::new(parts_dir)
+            .join(clipforge_core::rec::render::part_file_name(c.index));
+        let file_val = if path.is_file() {
+            Value::String(path.to_string_lossy().into_owned())
+        } else {
+            missing.push(format!(
+                "missing output for clip {} ({} / {}): {}",
+                c.index,
+                c.job_id,
+                c.clip_id,
+                path.display()
+            ));
+            Value::Null
+        };
+        entries.push(clip_result_entry(c, file_val));
+    }
+    (entries, missing)
+}
+
 // `record.done` clip entry: the stable {jobId, clipId, index, file} shape plus optional per-clip
 // camera plan metadata when a camera preset resolved for the clip (omitted for POV-only clips).
 fn clip_result_entry(c: &request::ClipRef, file: Value) -> Value {
@@ -208,10 +235,16 @@ fn clip_result_entry(c: &request::ClipRef, file: Value) -> Value {
         "index": c.index,
         "file": file,
     });
-    if let Some(cam) = &c.camera
-        && let Some(obj) = entry.as_object_mut()
-    {
-        obj.insert("camera".into(), cam.clone());
+    if let Some(obj) = entry.as_object_mut() {
+        if let Some(cam) = &c.camera {
+            obj.insert("camera".into(), cam.clone());
+        }
+        if let Some(pass) = c.pass {
+            obj.insert("pass".into(), json!(pass));
+        }
+        if let Some(reason) = &c.split_reason {
+            obj.insert("splitReason".into(), json!(reason));
+        }
     }
     entry
 }
@@ -254,26 +287,7 @@ fn finish(ctx: &RunContext, terminal: Terminal) {
                 .lock()
                 .map(|g| (*g).clone())
                 .unwrap_or_default();
-            let mut missing_msgs = Vec::new();
-            let mut clips_json = Vec::with_capacity(ctx.clips.len());
-            for c in &ctx.clips {
-                let path = std::path::Path::new(&ctx.parts_dir)
-                    .join(clipforge_core::rec::render::part_file_name(c.index));
-                let exists = path.is_file();
-                let file_val = if exists {
-                    Value::String(path.to_string_lossy().into_owned())
-                } else {
-                    missing_msgs.push(format!(
-                        "missing output for clip {} ({} / {}): {}",
-                        c.index,
-                        c.job_id,
-                        c.clip_id,
-                        path.display()
-                    ));
-                    Value::Null
-                };
-                clips_json.push(clip_result_entry(c, file_val));
-            }
+            let (clips_json, missing_msgs) = collect_done_clips(&ctx.parts_dir, &ctx.clips);
             if !ctx.clips.is_empty() && missing_msgs.len() == ctx.clips.len() {
                 ctx.gate.send_terminal(protocol::error_event(
                     &ctx.run_id,
@@ -577,6 +591,7 @@ mod tests {
             include_str!("prep.rs"),
             include_str!("preset.rs"),
             include_str!("camera.rs"),
+            include_str!("planner.rs"),
         ];
         let forbidden = [
             "ensure_hlae",
@@ -681,6 +696,8 @@ mod tests {
             clip_id: "clip-a".into(),
             index: 0,
             camera: None,
+            pass: None,
+            split_reason: None,
         };
         let entry = clip_result_entry(&plain, json!("/w/parts/part_00.mp4"));
         assert_eq!(
@@ -696,7 +713,7 @@ mod tests {
 
         let with_camera = request::ClipRef {
             camera: Some(json!({ "mode": "orbit", "used": true, "planHash": "abc" })),
-            ..plain
+            ..plain.clone()
         };
         let entry = clip_result_entry(&with_camera, Value::Null);
         assert_eq!(entry["jobId"], "job-1");
@@ -706,5 +723,79 @@ mod tests {
             entry["camera"],
             json!({ "mode": "orbit", "used": true, "planHash": "abc" })
         );
+
+        let with_pass = request::ClipRef {
+            pass: Some(2),
+            split_reason: Some("lead-in".into()),
+            ..plain.clone()
+        };
+        let entry = clip_result_entry(&with_pass, json!("/w/parts/part_00.mp4"));
+        assert_eq!(entry["pass"], 2);
+        assert_eq!(entry["splitReason"], "lead-in");
+        assert!(entry.get("camera").is_none());
+    }
+
+    #[test]
+    fn done_clips_keep_flat_request_order_and_part_index_mapping() {
+        let root = std::env::temp_dir().join(format!(
+            "fraglight_done_clips_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let parts = root.join("parts");
+        std::fs::create_dir_all(&parts).unwrap();
+        // Recording order could have take 0 -> flat 1, take 1 -> flat 0; files are named by flat index.
+        std::fs::write(parts.join("part_00.mp4"), b"zero").unwrap();
+        std::fs::write(parts.join("part_01.mp4"), b"one").unwrap();
+        let clips = vec![
+            request::ClipRef {
+                job_id: "job-1".into(),
+                clip_id: "clip-a".into(),
+                index: 0,
+                camera: Some(json!({ "mode": "orbit" })),
+                pass: Some(1),
+                split_reason: Some("lead-in".into()),
+            },
+            request::ClipRef {
+                job_id: "job-1".into(),
+                clip_id: "clip-b".into(),
+                index: 1,
+                camera: None,
+                pass: Some(0),
+                split_reason: None,
+            },
+        ];
+        let (entries, missing) = collect_done_clips(&parts.to_string_lossy(), &clips);
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(entries.len(), 2);
+        // entries stay in flattened request order with camera/pass metadata attached per flat index
+        assert_eq!(entries[0]["clipId"], "clip-a");
+        assert_eq!(entries[0]["index"], 0);
+        assert_eq!(
+            entries[0]["file"],
+            parts.join("part_00.mp4").to_string_lossy().as_ref()
+        );
+        assert_eq!(entries[0]["camera"], json!({ "mode": "orbit" }));
+        assert_eq!(entries[0]["pass"], 1);
+        assert_eq!(entries[0]["splitReason"], "lead-in");
+        assert_eq!(entries[1]["clipId"], "clip-b");
+        assert_eq!(entries[1]["index"], 1);
+        assert_eq!(
+            entries[1]["file"],
+            parts.join("part_01.mp4").to_string_lossy().as_ref()
+        );
+        assert!(entries[1].get("camera").is_none());
+        assert!(entries[1].get("splitReason").is_none());
+
+        // missing expected output reports file:null and a warning (existing behavior)
+        std::fs::remove_file(parts.join("part_01.mp4")).unwrap();
+        let (entries, missing) = collect_done_clips(&parts.to_string_lossy(), &clips);
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].contains("clip 1"));
+        assert_eq!(entries[1]["file"], Value::Null);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

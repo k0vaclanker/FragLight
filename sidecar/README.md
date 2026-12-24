@@ -78,7 +78,10 @@ Async events have no `id`:
   Events are never emitted after the terminal event; events produced during the synchronous start
   call are queued and flushed after the `record.start` response.
 - `clips` is in flattened request job/clip order. Each clip's file is the engine's deterministic
-  `parts/part_NN.mp4` output (same `part_file_name(index)` helper as core). A missing expected
+  `parts/part_NN.mp4` output (same `part_file_name(index)` helper as core). The pass planner reorders
+  recording takes but keeps each clip's request-flat index, so `file`/`index`/camera metadata stay
+  associated with the requested clip. Each entry may also carry optional `pass` (recording pass id)
+  and `splitReason` (`"overlap"` / `"lead-in"` when the clip starts a split pass). A missing expected
   output is reported as `file:null` with a warning entry (or `record.error` when no clip files exist).
 - `record.cancel` is idempotent and best-effort: it marks the run cancelled, calls
   `render::cancel_render()` and closes CS2; the terminal event is `record.cancelled` (a core
@@ -93,7 +96,8 @@ Async events have no `id`:
   `steamid - 76561197960265728` when valid), `name`, `round`, `startTick`/`endTick`, `slot` and
   `killTicks` (explicit or from `kills[].tick`). Each clip also carries optional `hits` (damage
   numbers), `hsTicks` (from `kills[].headshot`), `shotTicks` (edit-pack shake) and per-clip preset
-  `fx` overrides; clip order, `ClipRef` indexes and `parts/part_NN.mp4` association stay unchanged.
+  `fx` overrides; `ClipRef` indexes, result ordering and `parts/part_NN.mp4` association stay in
+  request-flat order via the planner's explicit `partIndex` (see Slice 4C below).
 - Engine options: `width`/`height`/`fps` from `hlae`; `fov` default 90; `hud` default `"full"`;
   `xray`; `hideDemoUi: true`; `blur:false`; `merge:false`; `keepParts:false`;
   `partsDir: workDir/parts`; `out: workDir`; `setupCommands`; `autoStart` default true;
@@ -301,16 +305,45 @@ Fallbacks keep `used: false`, `fallback: true`, `take: "pov"`, no insert, and su
 both in `camera.warnings` and through the existing `record.warning` event + terminal
 `record.done.params.warnings` list (still exactly one terminal event).
 
+## Forward-only pass planner (Slice 4C)
+
+`planner.rs` is a pure, deterministic forward-only planner wired into `request.rs` before the engine
+job is built. It does not talk to the filesystem/network and only looks at the flattened clips,
+resolved demo play paths, tick windows and appended window metadata.
+
+- **Grouping/order:** clips are grouped by resolved demo in first-seen request order; within a demo
+  they are sorted by `startTick` (ties keep request flat order). Clips in a demo pass record forward
+  in that sorted order, and non-overlapping clips stay in their original request order/pass.
+- **Split rule:** a same-demo clip starts a new pass when
+  `next.startTick < previous.endTick + PREROLL_TICKS` (`PREROLL_TICKS = 192`, the existing 3 s
+  seek lead-in); `splitReason` is `"overlap"` when it starts before the previous clip ends and
+  `"lead-in"` when it is merely too close. Each pass gets a global `pass` id (`0..`), and a split
+  emits a `record.warning` + done `warnings[]` entry with pass index, split reason and clip ids.
+  Clips in the same demo can therefore appear in multiple consecutive passes.
+- **Output/part mapping:** each engine job clip gets explicit `partIndex` (request-flat index) and
+  `pass` (plus optional `splitReason`). Core writes `parts/part_NN.mp4` using `clip.partIndex` instead
+  of take order and scopes `cf_<i>_load`/`cf_<i>_go`/`cf_<i>_rest` by demo+pass. A new pass on the
+  same demo emits the same `mirv_cmd clear` + `exec cf_<next>_load` + `playdemo "<same demo>"` reload
+  and schedule reset as a new demo; `partIndex`/`ClipRef`/`record.done` metadata stay associated with the
+  request-flat clip. Jobs without `pass`/`partIndex` (desktop GUI) keep the exact old cfg/numbering.
+- **Limits:** camera inserts, victim-POV replays and the post-round reaction tail are still appended
+  inside their take (default append-in-take) using the existing intra-take backward `demo_gototick`
+  seek (`from - 64` / replay/tail seeks). Only clip-window overlaps/close starts are split into
+  reload passes in 4C; a separate-take fallback seam for appended windows is deferred to Windows/HLAE
+  validation (4D). Progress stays normalized/clamped `0..1`, but pass reloads can make the estimated
+  progress jump (demo ticks restart per pass); this is documented and safe.
+
 ### Camera limitations / deferred work (4C/4D)
 
-- No forward-only pass planner yet (Slice 4C): camera inserts are still recorded as extra takes
-  after the clip/replays/tail via the existing backward `demo_gototick` seek (`from - 64`). Clips
-  whose insert/next-clip seek overlaps or moves backward are subject to the existing HLAE scheduling
-  limitation; same-window/overlapping take grouping and pass reloads are deferred.
+- Appended camera inserts still record inside the clip's take after the clip/replays/tail via the
+  existing backward `demo_gototick` seek (`from - 64`); the 4C pass planner splits only overlapping
+  clip windows into forward pass reloads. A separate-take fallback for insert/replay/tail windows
+  that move backward inside a take is deferred to 4D validation on the pinned HLAE/CS2 build.
 - No collision/occlusion filtering from `geometryPath` in 4B; no multi-phase camera timelines, live
   bone attach, ragdoll follow, DOF or camera shake. One camera phase per clip.
-- Windows/HLAE runtime behavior of `mirv_campath` timing/FOV and insert seeks still needs the Slice 4D
-  validation checklist on the pinned HLAE `v2.193.2` + current CS2 build.
+- Windows/HLAE runtime behavior of `mirv_campath` timing/FOV, pass reload `playdemo` on the same
+  demo, and insert seeks still needs the Slice 4D validation checklist on pinned HLAE `v2.193.2` +
+  current CS2 build.
 
 ## Tests
 
@@ -320,4 +353,7 @@ commands, request→job mapping, camera preset/anchor parsing, planner/XML deter
 fail-soft POV fallback + warnings, `record.done` camera metadata mapping, insert `rec_mult` and
 per-clip `mirv_fov` restore + generated insert XML cfg files, demo-path prep/cleanup, `ffmpeg.ini`,
 protocol serialization and a static no-network/no-download assertion for the sidecar (including
-`camera.rs`).
+`camera.rs` and `planner.rs`). Slice 4C adds tests for forward-only pass grouping/splits/deterministic
+ordering/flat part-index preservation/warnings, request/prep integration with camera metadata and
+cleanup, done-result ordering/part mapping, same-demo pass reload cfg, non-overlap cfg parity and
+part-index output naming in core.
