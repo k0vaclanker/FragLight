@@ -549,6 +549,31 @@ pub fn build_engine_job(
             if let Some(v) = e.fov {
                 fx.insert("fov".into(), json!(v));
             }
+            if let Some(v) = e.potato {
+                fx.insert("potato".into(), json!(v));
+            }
+            if let Some(mode) = &e.motion_blur {
+                match mode.as_str() {
+                    "off" => {
+                        fx.insert("blur".into(), json!(false));
+                    }
+                    "smooth" => {
+                        fx.insert("blur".into(), json!(true));
+                        fx.insert("blurSamples".into(), json!(3));
+                        fx.insert("blurShort".into(), json!(false));
+                    }
+                    "cinematic" => {
+                        fx.insert("blur".into(), json!(true));
+                        fx.insert("blurSamples".into(), json!(12));
+                        fx.insert("blurShort".into(), json!(true));
+                    }
+                    // parse_effects only returns whitelisted modes; unknown values never map.
+                    _ => {}
+                }
+            }
+            if let Some(v) = e.viewmodel_fov {
+                fx.insert("viewmodelFov".into(), json!(v));
+            }
 
             if e.damage == Some(true) && hits_json.is_empty() {
                 warnings.push(format!(
@@ -1390,6 +1415,73 @@ mod tests {
         // job-wide parity defaults stay untouched; per-clip overrides carry the preset
         assert_eq!(mapped.job["slowmo"], false);
         assert_eq!(mapped.job["hud"], "killfeed");
+    }
+
+    #[test]
+    fn maps_potato_motion_blur_and_viewmodel_fov_to_per_clip_fx() {
+        let mut req = sample_request();
+        req.jobs[0].clips[0].preset = Some(json!({
+            "id": "custom",
+            "version": 3,
+            "effects": { "potato": true, "motionBlur": "cinematic", "viewmodelFov": 54 }
+        }));
+        req.jobs[0].clips[1].preset = Some(json!({
+            "id": "custom",
+            "effects": { "motionBlur": " Smooth ", "viewmodelFov": 68 }
+        }));
+        req.jobs[1].clips[0].preset = Some(json!({ "id": "pov-only", "effects": {} }));
+
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        let clips = mapped.job["clips"].as_array().unwrap();
+        assert_eq!(
+            clips[0]["fx"],
+            json!({
+                "potato": true,
+                "blur": true,
+                "blurSamples": 12,
+                "blurShort": true,
+                "viewmodelFov": 54
+            })
+        );
+        assert_eq!(
+            clips[1]["fx"],
+            json!({
+                "blur": true,
+                "blurSamples": 3,
+                "blurShort": false,
+                "viewmodelFov": 68
+            })
+        );
+        // absent effects keep the parity clip shape (no fx key), inheriting job-wide defaults
+        assert!(clips[2].get("fx").is_none());
+        // job-wide defaults stay untouched and preserve old behavior
+        assert_eq!(mapped.job["blur"], false);
+        assert_eq!(mapped.job["blurSamples"], 3);
+        assert_eq!(mapped.job["blurShort"], false);
+        assert_eq!(mapped.job["potato"], false);
+        assert_eq!(mapped.job["vmFov"], 68.0);
+        assert!(mapped.warnings.is_empty(), "{:?}", mapped.warnings);
+    }
+
+    #[test]
+    fn motion_blur_off_and_invalid_effects_map_to_expected_clip_fx() {
+        let mut req = sample_request();
+        req.jobs[0].clips[0].preset = Some(json!({
+            "effects": { "potato": false, "motionBlur": "off", "viewmodelFov": 54.4 }
+        }));
+        req.jobs[0].clips[1].preset = Some(json!({}));
+        req.jobs[1].clips[0].preset = Some(json!({
+            "effects": { "potato": "yes", "motionBlur": "ultra", "viewmodelFov": "60" }
+        }));
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        let clips = mapped.job["clips"].as_array().unwrap();
+        assert_eq!(
+            clips[0]["fx"],
+            json!({ "potato": false, "blur": false, "viewmodelFov": 54 })
+        );
+        assert!(clips[1].get("fx").is_none());
+        assert!(clips[2].get("fx").is_none());
+        assert!(mapped.warnings.is_empty(), "{:?}", mapped.warnings);
     }
 
     #[test]

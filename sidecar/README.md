@@ -210,6 +210,11 @@ Update behavior (`assets.update`):
 
 ## Protocol v1
 
+Protocol version stays `1`. `hello.features` lists, in order,
+`["record","autoStart","pov-target","assets","effects.v2"]`; `effects.v2` gates the extended
+per-clip effects contract (`potato`, `motionBlur`, `viewmodelFov` in `preset.effects` mapped to
+`Clip.fx`), so clients can reject presets that need these fields against an older sidecar.
+
 Transport: newline-delimited UTF-8 JSON objects. Requests come from stdin; responses and async
 events go to stdout. **Stdout is protocol-only**; logs/diagnostics go to stderr. Unknown methods
 return an error. Requests have an `id`; responses echo it.
@@ -229,7 +234,7 @@ Requests:
 Responses:
 
 ```json
-{"id":1,"ok":true,"result":{"protocol":1,"engine":"fraglight-sidecar","version":"0.28.0","features":["record","autoStart","pov-target","assets"]}}
+{"id":1,"ok":true,"result":{"protocol":1,"engine":"fraglight-sidecar","version":"0.28.0","features":["record","autoStart","pov-target","assets","effects.v2"]}}
 {"id":2,"ok":true,"result":{"runId":"r1"}}
 {"id":2,"ok":false,"error":{"code":"invalid_request","message":"..."}}
 ```
@@ -304,8 +309,11 @@ Async events have no `id`:
   numeric, plus a harmless lock re-issue in `cf_<i>_s`; slots 1..=64 and slot 0 with non-empty
   sanitized name fallback). `Clip.fx` (`ClipFx`) holds optional per-clip overrides for
   `slowmo`, `damage`, `xray`, `hud`, `keys`, `replayMark`, `replayVoice`, `killFlash`, `flashColor`,
-  `hsZoom`, `editFx` and `fov`; missing fields inherit the job-wide value, so the desktop GUI keeps
-  its exact old behavior and multi-clip jobs can mix presets per clip.
+  `hsZoom`, `editFx`, `fov`, `potato`, `blur`, `blurSamples`, `blurShort` and `viewmodelFov`;
+  missing fields inherit the job-wide value, so the desktop GUI keeps its exact old behavior and
+  multi-clip jobs can mix presets per clip. Job-wide defaults stay `blur:false`,
+  `blurSamples:3`, `blurShort:false`, `potato:false` and `vmFov:68`; requests without the new
+  Slice 5 effects emit no new keys and keep the previous cfg/ffmpeg output byte-identical.
 - `closeRunningCs2` (default `false`): when true the sidecar closes an existing CS2 before
   `start_render_json`; when false core returns a clear "CS2 is already running" error.
 - **`keepRaw`:** when `options.keepRaw` is true the sidecar sets `job.keepRaw=true`; core moves each
@@ -322,7 +330,8 @@ Async events have no `id`:
 `clip.preset` is read as a declarative `{ id, version?, effects: { ... }, camera?: { ... } }`
 document. Only the whitelisted `effects` bag is used here; `camera` is parsed separately (Slice 4B,
 below) and never leaks into `effects`. Unknown keys, raw console commands and invalid values (wrong
-types, non-whitelisted enums, non-integer or out-of-range `fov`) are stripped deterministically.
+types, non-whitelisted enums, non-integer or out-of-range `fov`, non-number `viewmodelFov`) are
+stripped deterministically.
 A missing/empty/unknown preset is `pov-only` and leaves the Slice 1 parity behavior untouched.
 Effects are resolved per clip into `Clip.fx` overrides and per-clip `cine`/`tail`/`voice`
 metadata, so clips with different presets can live in one job with deterministic
@@ -344,6 +353,16 @@ metadata, so clips with different presets can live in one job with deterministic
 | `editFx` | `clip.fx.editFx`; ffmpeg grade/glow/punch-in/glitch/bars (shot shake uses optional `shotTicks`). |
 | `voice` (`none|all|team|enemy`) | Per-clip `clip.voice = [lo, hi]` 32-bit words (`all = -1,-1`; slots 1..32 go to `lo = tv_listen_voice_indices`, slots 33..64 go to `hi = tv_listen_voice_indices_h`; `team`/`enemy` use optional job `roster[]` slots/teams). |
 | `fov` (integer 60..120) | `clip.fx.fov`; `mirv_fov` set at clip start (job `fov` remains the baseline). |
+| `potato` (boolean) | `clip.fx.potato`; uses the existing core `POTATO_CMDS` at clip start and `POTATO_GRADE` before HUD. In mixed jobs the cvars are restored (`mat_fullbright 0`, `mat_disable_normal_mapping 0`, `r_texture_stream_mip_bias 0`, `sc_force_lod_level 0`) at a potato clip end and at the start of following non-potato clips; all-potato jobs keep the old cfg. |
+| `motionBlur` (`off|smooth|cinematic`) | `off` → `clip.fx.blur=false`; `smooth` → `blur=true, blurSamples=3, blurShort=false`; `cinematic` → `blur=true, blurSamples=12, blurShort=true`. Core records the whole job at the largest required multiplier (`3`/`12`, capped by `MAX_REC_FPS=960` and combined with slow-mo/edit/insert needs) and applies `tmix` per clip before HUD; `blurShort` halves the window (180° shutter). Clips without the field inherit job defaults (`blur:false, blurSamples:3, blurShort:false`). |
+| `viewmodelFov` (number 54..68) | `clip.fx.viewmodelFov`; JSON numbers are rounded to the nearest integer and clamped to `54..=68` (default `68` when absent; wrong types/invalid values are stripped). Core emits `viewmodel_fov` in the clip start cfg when any clip overrides it, restoring the job baseline (`68`) for clips without an override; default requests keep only the startup cfg baseline line. |
+
+Slice 5 effects use only commands/filters already present in core (`POTATO_CMDS`, `POTATO_GRADE`,
+`viewmodel_fov`, blur subframe capture + `tmix`) and need no new demo metadata, assets, hooks or
+network access. They are all per clip (`Clip.fx` fallbacks to job defaults), so a job can mix
+`potato`/normal, `off`/`smooth`/`cinematic` and different `viewmodelFov` values across clips. They
+are advertised by the `effects.v2` feature tag; clients should check it during hello before
+recording a preset that requests them.
 
 ### Prerequisites and limitations (warnings instead of silent wrong output)
 
@@ -578,13 +597,17 @@ record path vs asset module, sidecar dependency checks, core record-reachable mo
 Slice 4C adds tests for forward-only pass grouping/splits/deterministic ordering/flat part-index
 preservation/warnings, request/prep integration with camera metadata and cleanup, done-result
 ordering/part mapping, same-demo pass reload cfg, non-overlap cfg parity and part-index output
-naming in core.
+naming in core. Slice 5 adds pure parser tests for `potato`/`motionBlur`/`viewmodelFov`
+whitelisting, enum casing and rounding/clamping, request mapping tests for per-clip `fx` and
+absent-field parity, protocol `effects.v2` feature expectation, and core cfg/ffmpeg tests for
+per-clip potato cvars/reset lines, mixed blur capture multiplier/post windows/rebuild caps,
+per-clip `viewmodel_fov` override/restore and default cfg/filter byte parity.
 
 ### Linux / Ubuntu CI coverage
 
 - `cargo fmt -p fraglight-engine -- --check` checks sidecar formatting only.
 - `cargo test -p fraglight-engine --lib` runs the pure sidecar library tests (`protocol`,
-  `preset`, `planner`, `camera`) without compiling `clipforge-core` (31 tests).
+  `preset`, `planner`, `camera`) without compiling `clipforge-core` (33 tests).
 - `node --test scripts/hud.test.cjs` runs stub-parser contract tests for `scripts/hud.cjs`: JSON
   `{hud, keys}` output shape, clip/sample tick grid and freeze-end lookback, reserve accounting,
   top scoreboard time/bomb/round-end/side fields, key mask + `IN_SPEED` shift bit + speed

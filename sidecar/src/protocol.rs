@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const ENGINE_NAME: &str = "fraglight-sidecar";
 pub const ENGINE_VERSION: &str = "0.28.0";
-pub const FEATURES: [&str; 4] = ["record", "autoStart", "pov-target", "assets"];
+// Protocol stays v1; `effects.v2` gates the Slice 5 preset effects (`potato`, `motionBlur`,
+// `viewmodelFov`) mapped to per-clip `Clip.fx` overrides.
+pub const FEATURES: [&str; 5] = ["record", "autoStart", "pov-target", "assets", "effects.v2"];
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Request {
@@ -146,7 +148,7 @@ mod tests {
         assert_eq!(v["version"], "0.28.0");
         assert_eq!(
             v["features"],
-            json!(["record", "autoStart", "pov-target", "assets"])
+            json!(["record", "autoStart", "pov-target", "assets", "effects.v2"])
         );
     }
 

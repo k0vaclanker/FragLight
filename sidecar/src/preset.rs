@@ -20,11 +20,17 @@ pub struct PresetEffects {
     pub edit_fx: Option<bool>,
     pub voice: Option<String>,
     pub fov: Option<u32>,
+    pub potato: Option<bool>,
+    pub motion_blur: Option<String>,
+    pub viewmodel_fov: Option<u32>,
 }
 
 pub const HUD_MODES: [&str; 4] = ["full", "killfeed", "match", "game"];
 pub const FLASH_COLORS: [&str; 3] = ["pink", "white", "gold"];
 pub const VOICE_MODES: [&str; 4] = ["none", "all", "team", "enemy"];
+pub const MOTION_BLUR_MODES: [&str; 3] = ["off", "smooth", "cinematic"];
+pub const VIEWMODEL_FOV_MIN: u32 = 54;
+pub const VIEWMODEL_FOV_MAX: u32 = 68;
 
 fn as_bool(value: &Value) -> Option<bool> {
     value.as_bool()
@@ -43,6 +49,16 @@ fn as_enum(value: &Value, allowed: &[&str]) -> Option<String> {
 fn as_fov(value: &Value) -> Option<u32> {
     let n = value.as_u64()?;
     (60..=120).contains(&n).then_some(n as u32)
+}
+
+// viewmodelFov: a JSON number rounded to the nearest integer and clamped to 54..=68; strings,
+// booleans, null and non-finite values are ignored.
+fn as_viewmodel_fov(value: &Value) -> Option<u32> {
+    let n = value.as_f64()?;
+    if !n.is_finite() {
+        return None;
+    }
+    Some((n.round() as i64).clamp(VIEWMODEL_FOV_MIN as i64, VIEWMODEL_FOV_MAX as i64) as u32)
 }
 
 pub fn parse_effects(preset: Option<&Value>) -> PresetEffects {
@@ -99,6 +115,15 @@ pub fn parse_effects(preset: Option<&Value>) -> PresetEffects {
     if let Some(v) = bag.get("fov") {
         effects.fov = as_fov(v);
     }
+    if let Some(v) = bag.get("potato") {
+        effects.potato = as_bool(v);
+    }
+    if let Some(v) = bag.get("motionBlur") {
+        effects.motion_blur = as_enum(v, &MOTION_BLUR_MODES);
+    }
+    if let Some(v) = bag.get("viewmodelFov") {
+        effects.viewmodel_fov = as_viewmodel_fov(v);
+    }
     // Unknown keys (raw HLAE commands, random options) are never copied through.
     effects
 }
@@ -150,7 +175,10 @@ mod tests {
                 "hsZoom": true,
                 "editFx": true,
                 "voice": " Team ",
-                "fov": 120
+                "fov": 120,
+                "potato": true,
+                "motionBlur": " Cinematic ",
+                "viewmodelFov": 60
             },
             "camera": { "mode": "orbit" }
         })));
@@ -172,6 +200,9 @@ mod tests {
                 edit_fx: Some(true),
                 voice: Some("team".into()),
                 fov: Some(120),
+                potato: Some(true),
+                motion_blur: Some("cinematic".into()),
+                viewmodel_fov: Some(60),
             }
         );
     }
@@ -195,6 +226,9 @@ mod tests {
                 "editFx": "yes",
                 "voice": "everyone",
                 "fov": 59,
+                "potato": "yes",
+                "motionBlur": "ultra",
+                "viewmodelFov": "60",
                 "mirv_pov": true,
                 "rawCommands": ["quit"],
                 "camera": {"mode": "orbit"}
@@ -211,6 +245,56 @@ mod tests {
                 ..PresetEffects::default()
             }
         );
+    }
+
+    #[test]
+    fn motion_blur_and_potato_accept_only_whitelisted_values() {
+        for good in ["off", "smooth", "cinematic"] {
+            let parsed = parse_effects(Some(&json!({
+                "effects": { "motionBlur": format!(" {good} "), "potato": false }
+            })));
+            assert_eq!(parsed.motion_blur.as_deref(), Some(good));
+            assert_eq!(parsed.potato, Some(false));
+        }
+        for bad in [
+            json!("fast"),
+            json!("on"),
+            json!(true),
+            json!(3),
+            json!(null),
+        ] {
+            let parsed = parse_effects(Some(&json!({
+                "effects": { "motionBlur": &bad, "potato": "yes" }
+            })));
+            assert_eq!(parsed.motion_blur, None, "{bad}");
+            assert_eq!(parsed.potato, None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn viewmodel_fov_rounds_and_clamps_to_54_68() {
+        for (raw, want) in [
+            (json!(54), 54),
+            (json!(68), 68),
+            (json!(60), 60),
+            (json!(54.4), 54),
+            (json!(54.6), 55),
+            (json!(60.5), 61),
+            (json!(68.6), 68),
+            (json!(10), 54),
+            (json!(100), 68),
+            (json!(-5), 54),
+        ] {
+            let parsed = parse_effects(Some(&json!({"effects": {"viewmodelFov": raw}})));
+            assert_eq!(parsed.viewmodel_fov, Some(want), "{raw}");
+        }
+        for bad in [json!("60"), json!(true), json!(null), json!([60])] {
+            assert_eq!(
+                parse_effects(Some(&json!({"effects": {"viewmodelFov": &bad}}))).viewmodel_fov,
+                None,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

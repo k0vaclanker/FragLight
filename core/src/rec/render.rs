@@ -30,6 +30,11 @@ pub struct ClipFx {
     pub hs_zoom: Option<bool>,
     pub edit_fx: Option<bool>,
     pub fov: Option<u32>,
+    pub potato: Option<bool>,
+    pub blur: Option<bool>,
+    pub blur_samples: Option<u32>,
+    pub blur_short: Option<bool>,
+    pub viewmodel_fov: Option<f32>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -299,9 +304,23 @@ fn clip_flash_color<'a>(j: &'a Job, c: &'a Clip) -> &'a str {
 fn clip_hs_zoom(j: &Job, c: &Clip) -> bool { c.fx.hs_zoom.unwrap_or(j.hs_zoom) }
 fn clip_edit_fx(j: &Job, c: &Clip) -> bool { c.fx.edit_fx.unwrap_or(j.edit_fx) }
 fn clip_fov(j: &Job, c: &Clip) -> u32 { c.fx.fov.unwrap_or(j.fov) }
+fn clip_potato(j: &Job, c: &Clip) -> bool { c.fx.potato.unwrap_or(j.potato) }
+fn clip_blur(j: &Job, c: &Clip) -> bool { c.fx.blur.unwrap_or(j.blur) }
+fn clip_blur_samples(j: &Job, c: &Clip) -> u32 { c.fx.blur_samples.unwrap_or(j.blur_samples) }
+fn clip_blur_short(j: &Job, c: &Clip) -> bool { c.fx.blur_short.unwrap_or(j.blur_short) }
+fn clip_viewmodel_fov(j: &Job, c: &Clip) -> f32 { c.fx.viewmodel_fov.unwrap_or(j.vm_fov) }
 fn job_uses_game_hud(j: &Job) -> bool { if j.clips.is_empty() { j.hud == "game" } else { j.clips.iter().any(|c| clip_hud(j, c) == "game") } }
 fn any_clip_xray_override(j: &Job) -> bool { j.clips.iter().any(|c| c.fx.xray.is_some()) }
 fn any_clip_fov_override(j: &Job) -> bool { j.clips.iter().any(|c| c.fx.fov.is_some()) }
+fn any_clip_viewmodel_fov_override(j: &Job) -> bool { j.clips.iter().any(|c| c.fx.viewmodel_fov.is_some()) }
+// Whether any clip actually renders with potato (job-wide fallback included), and whether a job
+// mixes potato clips with normal ones (so the cvars need restoring after/before each clip).
+fn job_uses_potato(j: &Job) -> bool {
+    if j.clips.is_empty() { j.potato } else { j.clips.iter().any(|c| clip_potato(j, c)) }
+}
+fn job_has_non_potato_clip(j: &Job) -> bool {
+    if j.clips.is_empty() { !j.potato } else { j.clips.iter().any(|c| !clip_potato(j, c)) }
+}
 
 // How many times more often we record than the final video: blur gets the chosen subframe count
 // (within MAX_REC_FPS), slow-mo and choruses get at least 3 so the slowdown uses real frames, the small
@@ -310,7 +329,16 @@ fn rec_mult(j: &Job) -> u32 {
     // inserts play at INSERT_SPEED (0.4x), so they need at least 3 recorded frames per output frame too
     let clip_need = j.clips.iter().any(|c| clip_slowmo(j, c) || clip_edit_fx(j, c) || !c.drops.is_empty() || !c.inserts.is_empty());
     let need = if j.slowmo || j.edit_fx || clip_need { 3 } else if j.track.is_some() { 2 } else { 1 };
-    let blur = if j.blur { j.blur_samples.clamp(3, (MAX_REC_FPS / j.fps.max(1)).max(3)) } else { 1 };
+    // blur is per clip: the job records enough subframes for the largest blurSamples any clip asks
+    // for (capped at MAX_REC_FPS); mixed off/smooth/cinematic jobs use that single capture rate.
+    let cap = (MAX_REC_FPS / j.fps.max(1)).max(3);
+    let blur = if j.clips.is_empty() {
+        if j.blur { j.blur_samples.clamp(3, cap) } else { 1 }
+    } else {
+        j.clips.iter().filter(|c| clip_blur(j, c))
+            .map(|c| clip_blur_samples(j, c).clamp(3, cap))
+            .max().unwrap_or(1)
+    };
     need.max(blur)
 }
 
@@ -333,6 +361,10 @@ const REEL_XFADE: f64 = 0.35;
 // glow in flat texture color, surfaces are flat without normal maps, textures blurry, models at the
 // lowest LOD. The game closes after the render, so nothing needs restoring.
 const POTATO_CMDS: &str = "sv_cheats 1\nmat_fullbright 1\nmat_disable_normal_mapping 1\nr_texture_stream_mip_bias 3\nsc_force_lod_level 3\n";
+// Restores the cvars POTATO_CMDS changes when one job mixes potato and normal clips. Exact engine
+// defaults still need Windows/HLAE runtime verification; sv_cheats is left on because inserts and
+// user setup commands may rely on it.
+const POTATO_RESET_CMDS: &str = "mat_fullbright 0\nmat_disable_normal_mapping 0\nr_texture_stream_mip_bias 0\nsc_force_lod_level 0\n";
 const POTATO_GRADE: &str = "eq=contrast=1.3:saturation=1.5:gamma=0.8";
 
 fn media_duration(ff: &Path, path: &Path) -> Option<f64> {
@@ -1239,13 +1271,24 @@ fn post_filter(j: &Job, cl: &Clip, has_audio: bool, rubberband: bool, hud: Optio
     }
     // raw footage can be faster than this render needs (rebuild without the game), so use the real window
     let src_mult = if j.src_fps > 0 { (j.src_fps / j.fps.max(1)).max(1) } else { rec_mult(j) };
-    if let Some(f) = blur_filter(src_mult, j.blur_short).filter(|_| j.blur) {
-        head += &format!("[{cur}]{f}[vb];");
-        cur = "vb";
+    if clip_blur(j, cl) {
+        // Per-clip profiles use the clip's own subframe window (clamped like rec_mult) and never more
+        // than the frames actually recorded. Legacy job-wide rebuilds keep using the whole raw window.
+        let legacy_job = j.src_fps > 0 && cl.fx.blur.is_none() && cl.fx.blur_samples.is_none() && cl.fx.blur_short.is_none();
+        let mult = if legacy_job {
+            src_mult
+        } else {
+            let cap = (MAX_REC_FPS / j.fps.max(1)).max(3);
+            clip_blur_samples(j, cl).clamp(3, cap).min(src_mult).max(1)
+        };
+        if let Some(f) = blur_filter(mult, clip_blur_short(j, cl)) {
+            head += &format!("[{cur}]{f}[vb];");
+            cur = "vb";
+        }
     }
     // "Potato": mat_fullbright gives a pale blown-out image (game exposure can't be fixed by commands),
     // so bring back contrast and saturation. Before our own HUD so its colors stay intact
-    if j.potato { head += &format!("[{cur}]{POTATO_GRADE}[vp];"); cur = "vp"; }
+    if clip_potato(j, cl) { head += &format!("[{cur}]{POTATO_GRADE}[vp];"); cur = "vp"; }
     if let Some(idx) = hud {
         head += &format!("[{cur}][{idx}:v]overlay=0:0:format=auto[vh];");
         cur = "vh";
@@ -1542,6 +1585,9 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
     // if the snippet is missing, direct spec_player commands still run).
     let any_xray_override = any_clip_xray_override(j);
     let any_fov_override = any_clip_fov_override(j);
+    let any_viewmodel_fov_override = any_clip_viewmodel_fov_override(j);
+    let any_potato = job_uses_potato(j);
+    let mixed_potato = job_has_non_potato_clip(j);
     let any_game_hud = job_uses_game_hud(j);
     let mut per_demo = "mirv_script_load \"mirv_script_spec_lock.js\"\n".to_string();
     per_demo += &format!("spec_show_xray {}\n", j.xray as u8);
@@ -1592,6 +1638,7 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         let clip_hud_mode = clip_hud(j, cl);
         let clip_xray_on = clip_xray(j, cl);
         if any_fov_override { sky_on += &format!("mirv_fov {}\n", clip_fov(j, cl)); }
+        if any_viewmodel_fov_override { sky_on += &format!("viewmodel_fov {}\n", clip_viewmodel_fov(j, cl)); }
         if any_xray_override { sky_on += &format!("spec_show_xray {}\n", clip_xray_on as u8); }
         // HUD set explicitly at every clip start: CS2 remembers these settings between launches, and after
         // a clean intro (or a previous render in another mode) some demos lost their HUD
@@ -1613,8 +1660,10 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
             // so the pixel HUD itself keeps the demo panel away while this is 0
             if j.hide_demo_ui { sky_on += "demo_ui_mode 0\n"; }
         }
-            // at every clip start: cheat cvars get reset after playdemo of the next demo
-        if j.potato { sky_on += POTATO_CMDS; }
+            // at every clip start: cheat cvars get reset after playdemo of the next demo; per-clip
+            // potato jobs also restore the normal look for clips that don't use it
+        if clip_potato(j, cl) { sky_on += POTATO_CMDS; }
+        else if any_potato { sky_on += POTATO_RESET_CMDS; }
         // Fallback POV targeting at clip start too: a very early clip or a pass reload can miss
         // cf_<i>_pre, so always issue unlock -> spec_mode 2 -> spec_player -> lock here.
         let mut start_cfg = format!("{sky_on}mirv_script_spec_lock 0\nspec_mode 2\nspec_player {target}\n");
@@ -1628,6 +1677,7 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         let fin = if cl.inserts.is_empty() { format!("cf_{i}_e") } else { format!("cf_{i}_ins0") };
         let mut end = String::from("mirv_streams record end\n");
         if cl.night { end += "mirv_sky material default\n"; }
+        if clip_potato(j, cl) && mixed_potato { end += POTATO_RESET_CMDS; }
         end += "cl_drawhud 1\n";
         let reps = replays(cl);
         let replay_spec_targets = replay_targets(cl);
@@ -3754,5 +3804,158 @@ mod clip_fx_tests {
         assert!(ed.contains("drawbox@bt="), "{ed}");
         assert!(dir.join("edit.cmd").is_file());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_clip_potato_blur_and_viewmodel_fov_cfg_and_graph() {
+        let mut c0 = clip_json(1000, 2000);
+        c0["fx"] = json!({
+            "potato": true, "blur": true, "blurSamples": 3, "blurShort": false, "viewmodelFov": 54
+        });
+        let mut c1 = clip_json(3000, 4000);
+        c1["fx"] = json!({ "blur": true, "blurSamples": 12, "blurShort": true });
+        let mut c2 = clip_json(5000, 6000);
+        c2["fx"] = json!({ "potato": false });
+        let j: Job = serde_json::from_value(base_job(vec![c0, c1, c2])).unwrap();
+
+        assert!(clip_potato(&j, &j.clips[0]));
+        assert!(!clip_potato(&j, &j.clips[1]));
+        assert!(!clip_potato(&j, &j.clips[2]));
+        assert!(clip_blur(&j, &j.clips[0]));
+        assert_eq!(clip_blur_samples(&j, &j.clips[0]), 3);
+        assert!(!clip_blur_short(&j, &j.clips[0]));
+        assert_eq!(clip_blur_samples(&j, &j.clips[1]), 12);
+        assert!(clip_blur_short(&j, &j.clips[1]));
+        assert_eq!(clip_viewmodel_fov(&j, &j.clips[0]), 54.0);
+        assert_eq!(clip_viewmodel_fov(&j, &j.clips[1]), 68.0);
+        // the largest blurSamples of any clip drives the recording multiplier for the whole job
+        assert_eq!(rec_mult(&j), 12);
+
+        let g0 = post_filter(&j, &j.clips[0], true, false, None, false);
+        assert!(g0.contains(POTATO_GRADE), "{g0}");
+        assert!(g0.contains("[0:v]tmix=frames=3[vb];"), "{g0}");
+        let g1 = post_filter(&j, &j.clips[1], true, false, None, false);
+        assert!(!g1.contains(POTATO_GRADE), "{g1}");
+        // 12 subframes with the 180-degree shutter blend half the window
+        assert!(g1.starts_with("[0:v]tmix=frames=6:"), "{g1}");
+        let g2 = post_filter(&j, &j.clips[2], true, false, None, false);
+        assert!(!g2.contains(POTATO_GRADE), "{g2}");
+        assert!(!g2.contains("tmix"), "{g2}");
+
+        let (head, _, files) = build_cfg(&j, 720, Path::new("w"), Path::new("cfg"));
+        // baseline head keeps the job viewmodel fov; no potato cvars leak into the startup cfg
+        assert!(head.contains("viewmodel_fov 68\n"), "{head}");
+        assert!(!head.contains("mat_fullbright"), "{head}");
+        let s0 = file(&files, "cf_0_s");
+        assert!(s0.contains(POTATO_CMDS), "{s0}");
+        assert!(s0.contains("viewmodel_fov 54\n"), "{s0}");
+        let e0 = file(&files, "cf_0_e");
+        assert!(e0.contains(POTATO_RESET_CMDS), "{e0}");
+        let s1 = file(&files, "cf_1_s");
+        assert!(s1.contains(POTATO_RESET_CMDS), "{s1}");
+        assert!(!s1.contains(POTATO_CMDS), "{s1}");
+        assert!(s1.contains("viewmodel_fov 68\n"), "{s1}");
+        let e1 = file(&files, "cf_1_e");
+        assert!(!e1.contains("mat_fullbright 0"), "{e1}");
+        let s2 = file(&files, "cf_2_s");
+        assert!(s2.contains(POTATO_RESET_CMDS), "{s2}");
+        assert!(s2.contains("viewmodel_fov 68\n"), "{s2}");
+    }
+
+    #[test]
+    fn job_wide_potato_keeps_old_cfg_without_reset_lines() {
+        let c0 = clip_json(1000, 2000);
+        let c1 = clip_json(3000, 4000);
+        let mut raw = base_job(vec![c0, c1]);
+        raw["potato"] = json!(true);
+        let j: Job = serde_json::from_value(raw).unwrap();
+        assert!(job_uses_potato(&j));
+        assert!(!job_has_non_potato_clip(&j));
+        let (_, _, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+        for name in ["cf_0_s", "cf_1_s"] {
+            assert!(file(&files, name).contains(POTATO_CMDS), "{name}");
+        }
+        for name in ["cf_0_e", "cf_1_e"] {
+            assert!(!file(&files, name).contains("mat_fullbright 0"), "{name}");
+        }
+        for c in &j.clips {
+            assert!(post_filter(&j, c, true, false, None, false).contains(POTATO_GRADE));
+        }
+    }
+
+    #[test]
+    fn per_clip_blur_off_overrides_job_blur_and_rebuild_windows() {
+        let mut c0 = clip_json(1000, 2000);
+        c0["fx"] = json!({ "blur": false });
+        let mut c1 = clip_json(3000, 4000);
+        c1["fx"] = json!({ "blur": true, "blurSamples": 3, "blurShort": false });
+        let mut raw = base_job(vec![c0, c1]);
+        raw["blur"] = json!(true);
+        raw["blurSamples"] = json!(12);
+        let j: Job = serde_json::from_value(raw).unwrap();
+        // only clip 1 wants blur, with 3 samples -> multiplier is 3, not the job default 12
+        assert_eq!(rec_mult(&j), 3);
+        assert!(!post_filter(&j, &j.clips[0], true, false, None, false).contains("tmix"));
+        assert!(post_filter(&j, &j.clips[1], true, false, None, false).contains("tmix=frames=3"));
+
+        // every clip explicitly disables blur -> no subframe multiplier at all
+        let mut c2 = clip_json(5000, 6000);
+        c2["fx"] = json!({ "blur": false });
+        let mut raw2 = base_job(vec![c2]);
+        raw2["blur"] = json!(true);
+        raw2["blurSamples"] = json!(12);
+        let j2: Job = serde_json::from_value(raw2).unwrap();
+        assert_eq!(rec_mult(&j2), 1);
+        assert!(!post_filter(&j2, &j2.clips[0], true, false, None, false).contains("tmix"));
+
+        // legacy job-wide blur (no per-clip overrides) still uses the whole raw window when rebuilding
+        let c3 = clip_json(1000, 2000);
+        let mut raw3 = base_job(vec![c3]);
+        raw3["blur"] = json!(true);
+        raw3["blurSamples"] = json!(3);
+        let mut j3: Job = serde_json::from_value(raw3).unwrap();
+        j3.src_fps = 600;
+        assert_eq!(rec_mult(&j3), 3);
+        assert!(post_filter(&j3, &j3.clips[0], true, false, None, false).contains("tmix=frames=10:"));
+        // an explicit per-clip profile caps the rebuild window to that clip's samples
+        j3.clips[0].fx.blur_samples = Some(3);
+        let g = post_filter(&j3, &j3.clips[0], true, false, None, false);
+        assert!(g.contains("tmix=frames=3"), "{g}");
+
+        // cinematic at 120 fps is capped by MAX_REC_FPS (960 / 120 = 8 subframes, short shutter -> 4)
+        let mut c4 = clip_json(1000, 2000);
+        c4["fx"] = json!({ "blur": true, "blurSamples": 12, "blurShort": true });
+        let mut raw4 = base_job(vec![c4]);
+        raw4["fps"] = json!(120);
+        let j4: Job = serde_json::from_value(raw4).unwrap();
+        assert_eq!(rec_mult(&j4), 8);
+        let g4 = post_filter(&j4, &j4.clips[0], true, false, None, false);
+        assert!(g4.starts_with("[0:v]tmix=frames=4:"), "{g4}");
+    }
+
+    #[test]
+    fn absent_new_clip_fx_keep_cfg_and_filter_byte_parity() {
+        let c0 = clip_json(1000, 2000);
+        let c1 = clip_json(3000, 4000);
+        let j: Job = serde_json::from_value(base_job(vec![c0, c1])).unwrap();
+        let (head, _, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+        assert!(head.contains("viewmodel_fov 68\n"), "{head}");
+        assert!(!head.contains("mat_fullbright"), "{head}");
+        for name in ["cf_0_s", "cf_1_s", "cf_0_e", "cf_1_e", "cf_0_pre", "cf_1_pre"] {
+            let body = file(&files, name);
+            assert!(!body.contains("viewmodel_fov"), "{name}: {body}");
+            assert!(!body.contains("mat_fullbright"), "{name}: {body}");
+            assert!(!body.contains("mat_disable_normal_mapping"), "{name}: {body}");
+            assert!(!body.contains("r_texture_stream_mip_bias"), "{name}: {body}");
+            assert!(!body.contains("sc_force_lod_level"), "{name}: {body}");
+        }
+        for c in &j.clips {
+            let g = post_filter(&j, c, true, false, None, false);
+            assert_eq!(
+                g,
+                format!("[0:v]fps=60[v];[1:a]{AUDIO_FMT}[a]"),
+                "{g}"
+            );
+        }
     }
 }
