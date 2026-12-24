@@ -951,6 +951,7 @@ fn temp_demo_filename_with_key(demo_path: &str, key_suffix: &str) -> String {
 }
 
 // Deterministic unique .dem name for csgoDir/demolab_tmp (no network, no random).
+#[allow(dead_code)]
 pub fn temp_demo_filename(demo_path: &str) -> String {
     temp_demo_filename_with_key(demo_path, "")
 }
