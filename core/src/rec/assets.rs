@@ -451,6 +451,13 @@ fn require_official_url(asset: &str, url: &str) -> Result<(), String> {
             "{asset} target URL must be an official upstream release asset download URL ({prefix}...)"
         ));
     }
+    let rest = &url[prefix.len()..];
+    let tag = rest.split('/').next().unwrap_or("");
+    if tag.is_empty() || tag.eq_ignore_ascii_case("latest") || !rest.contains('/') {
+        return Err(format!(
+            "{asset} target URL must name an exact release tag and asset (not latest)"
+        ));
+    }
     Ok(())
 }
 
@@ -1350,20 +1357,28 @@ mod tests {
         // non-official origin rejected (even though it is a valid URL)
         let bad_url = sample_ffmpeg_target(
             "N-130505-g065ec55e1d",
-            "https://example.com/ffmpeg.zip",
+            "https://github.com/evil/repo/releases/download/v1/ffmpeg.zip",
             &sha,
         );
         let err = validate_asset_target("ffmpeg", &bad_url).unwrap_err();
         assert!(err.contains("official upstream release asset"), "{err}");
+        // placeholder origins are rejected too
+        let placeholder_url = sample_ffmpeg_target(
+            "N-130505-g065ec55e1d",
+            "https://example.com/ffmpeg.zip",
+            &sha,
+        );
+        let err = validate_asset_target("ffmpeg", &placeholder_url).unwrap_err();
+        assert!(err.contains("URL is invalid"), "{err}");
 
-        // releases/latest rejected
+        // floating "latest" tags are rejected even under the official prefix
         let latest = sample_ffmpeg_target(
             "N-130505-g065ec55e1d",
             &format!("{FFMPEG_URL_PREFIX}latest/ffmpeg.zip"),
             &sha,
         );
-        // "latest" still starts with prefix; only releases/latest substring is rejected
-        assert!(validate_asset_target("ffmpeg", &latest).is_ok());
+        let err = validate_asset_target("ffmpeg", &latest).unwrap_err();
+        assert!(err.contains("exact release tag"), "{err}");
 
         // placeholder / zero checksum rejected
         let zero = sample_ffmpeg_target("N-130505-g065ec55e1d", &ffmpeg_url, &"0".repeat(64));
