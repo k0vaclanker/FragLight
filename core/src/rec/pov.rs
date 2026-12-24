@@ -4,12 +4,19 @@
 // %LOCALAPPDATA%\clipforge\hlae-pov with our hook in x64 and junctions to the real HLAE for resources
 // and ffmpeg. The hook treats the folder above its x64 as the HLAE dir, so shaders, scripts and
 // ffmpeg are picked up from there.
+use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
 use crate::rec::render::no_window;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PovStatus {
+    pub available: bool,
+    pub path: Option<String>,
+}
 
 static POV_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -27,6 +34,16 @@ fn bundled_dll() -> PathBuf {
 /// Whether a mirv_pov-capable HLAE hook is available locally (no download).
 pub fn available() -> bool {
     bundled_dll().is_file()
+}
+
+/// Local status of the bundled patched hook (exe-adjacent `pov/` or dev `res/pov`). Never downloads.
+pub fn status() -> PovStatus {
+    let dll = bundled_dll();
+    let available = dll.is_file();
+    PovStatus {
+        available,
+        path: available.then(|| dll.to_string_lossy().into_owned()),
+    }
 }
 
 fn own_dir() -> PathBuf {

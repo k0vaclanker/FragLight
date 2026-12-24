@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const ENGINE_NAME: &str = "fraglight-sidecar";
 pub const ENGINE_VERSION: &str = "0.28.0";
-pub const FEATURES: [&str; 3] = ["record", "autoStart", "pov-target"];
+pub const FEATURES: [&str; 4] = ["record", "autoStart", "pov-target", "assets"];
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Request {
@@ -101,6 +101,37 @@ pub fn done_event(run_id: &str, clips: Vec<Value>, warnings: Vec<String>) -> Val
     )
 }
 
+fn unit_progress(progress: f64) -> f64 {
+    if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+pub fn asset_progress_event(
+    asset: &str,
+    step: &str,
+    done: f64,
+    total: f64,
+    progress: f64,
+) -> Value {
+    event(
+        "assets.progress",
+        json!({
+            "asset": asset,
+            "step": step,
+            "done": if done.is_finite() { done } else { 0.0 },
+            "total": if total.is_finite() { total } else { 0.0 },
+            "progress": unit_progress(progress),
+        }),
+    )
+}
+
+pub fn asset_log_event(asset: &str, message: &str) -> Value {
+    event("assets.log", json!({ "asset": asset, "message": message }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,7 +142,10 @@ mod tests {
         assert_eq!(v["protocol"], 1);
         assert_eq!(v["engine"], "fraglight-sidecar");
         assert_eq!(v["version"], "0.28.0");
-        assert_eq!(v["features"], json!(["record", "autoStart", "pov-target"]));
+        assert_eq!(
+            v["features"],
+            json!(["record", "autoStart", "pov-target", "assets"])
+        );
     }
 
     #[test]
@@ -157,5 +191,22 @@ mod tests {
         assert_eq!(d["event"], "record.done");
         assert_eq!(d["params"]["clips"][0]["file"], "/x/part_00.mp4");
         assert_eq!(d["params"]["warnings"], json!([]));
+    }
+
+    #[test]
+    fn asset_events_have_expected_shape() {
+        let p = asset_progress_event("hlae", "download", 512.0, 1024.0, 2.5);
+        assert_eq!(p["event"], "assets.progress");
+        assert_eq!(p["params"]["asset"], "hlae");
+        assert_eq!(p["params"]["step"], "download");
+        assert_eq!(p["params"]["done"], 512.0);
+        assert_eq!(p["params"]["total"], 1024.0);
+        assert_eq!(p["params"]["progress"], 1.0);
+        let p = asset_progress_event("ffmpeg", "verify", 0.0, 0.0, f64::NAN);
+        assert_eq!(p["params"]["progress"], 0.0);
+        let l = asset_log_event("pov", "bundled hook present");
+        assert_eq!(l["event"], "assets.log");
+        assert_eq!(l["params"]["asset"], "pov");
+        assert_eq!(l["params"]["message"], "bundled hook present");
     }
 }

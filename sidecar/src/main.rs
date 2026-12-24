@@ -1,7 +1,9 @@
 //! fraglight-engine: headless sidecar for the FragLight recording engine.
 //! Protocol: newline-delimited JSON requests on stdin, responses/events on stdout, diagnostics on stderr.
-//! No network, no auto-download/update: HLAE/FFmpeg/CS2 paths are supplied by the caller.
+//! Recording paths never use the network or auto-download/update: HLAE/FFmpeg/CS2 paths are
+//! supplied by the caller. Only explicit `assets.check`/`assets.update` may use the network.
 #![recursion_limit = "256"]
+mod assets;
 mod camera;
 mod prep;
 mod preset;
@@ -484,6 +486,9 @@ fn dispatch(state: &AppState, req: Request) -> Outcome {
         "hello" => Outcome::response(protocol::ok(&req.id, protocol::hello_result())),
         "record.start" => start_record(state, &req),
         "record.cancel" => cancel_record(state, &req),
+        "assets.status" => assets::status(&req),
+        "assets.check" => assets::check(&req),
+        "assets.update" => assets::update(state, &req),
         "shutdown" => Outcome {
             response: Some(protocol::ok(&req.id, json!({}))),
             open_gate: None,
@@ -569,7 +574,8 @@ mod tests {
     }
 
     #[test]
-    fn sidecar_never_calls_downloads_or_network() {
+    fn sidecar_record_path_never_calls_downloads_network_or_assets() {
+        // Non-asset modules: no network, no download/ensure helpers, no core asset module calls.
         let sources = [
             include_str!("main.rs"),
             include_str!("protocol.rs"),
@@ -588,6 +594,8 @@ mod tests {
             "fixdemo.cjs",
             "http://",
             "https://",
+            "rec::assets",
+            "core_assets",
         ];
         for src in sources {
             let prod = production(src);
@@ -597,6 +605,50 @@ mod tests {
                     "forbidden sidecar call/dependency: {word}"
                 );
             }
+        }
+        // The record start/cancel/shutdown code itself never touches the asset module.
+        let main_prod = production(include_str!("main.rs"));
+        let start = main_prod.find("fn start_record").unwrap();
+        let end = main_prod.find("fn dispatch").unwrap();
+        let record_path = &main_prod[start..end];
+        for word in ["assets::", "rec::assets", "download", "ensure_", "http"] {
+            assert!(
+                !record_path.contains(word),
+                "record path must not call/mention {word}"
+            );
+        }
+        // The asset module may call core asset functions, but has no HTTP client dependency or
+        // direct download/ensure calls of its own.
+        let assets_prod = production(include_str!("assets.rs"));
+        for word in [
+            "ensure_hlae",
+            "ensure_ffmpeg",
+            "ensure_reshade",
+            "ureq",
+            "reqwest",
+            "download(",
+            "fixdemo.cjs",
+            "http://",
+            "https://",
+        ] {
+            assert!(
+                !assets_prod.contains(word),
+                "forbidden sidecar asset call/dependency: {word}"
+            );
+        }
+        // Core's render path is the record path; it never calls ensure/download or the asset module.
+        let render_prod = production(include_str!("../../core/src/rec/render.rs"));
+        for word in [
+            "ensure_hlae(",
+            "ensure_ffmpeg(",
+            "ensure_reshade(",
+            "rec::assets::",
+            "ffmpeg::download(",
+        ] {
+            assert!(
+                !render_prod.contains(word),
+                "core render path must not call {word}"
+            );
         }
         let cargo = include_str!("../Cargo.toml");
         assert!(!cargo.contains("ureq"));

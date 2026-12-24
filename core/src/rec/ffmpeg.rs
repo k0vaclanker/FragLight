@@ -33,14 +33,18 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     n(a) == n(b)
 }
 
+pub const VERSION_FILE: &str = "clipforge_version.txt";
+
 fn own_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("clipforge").join("ffmpeg")
+    crate::rec::assets::default_assets_root().join("ffmpeg")
 }
 
 fn own() -> Option<PathBuf> {
-    let p = own_dir().join("ffmpeg.exe");
-    p.exists().then_some(p)
+    let dir = own_dir();
+    let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    [dir.join("bin").join(exe), dir.join(exe)]
+        .into_iter()
+        .find(|p| p.is_file())
 }
 
 // Sidecar/headless mode supplies an explicit ffmpeg path; it always wins over discovery and never
@@ -192,8 +196,29 @@ pub fn ensure_ffmpeg(app: super::host::Sink, hlae: String) -> Result<String, Str
         let Some(d) = &own_hlae else { return Ok(src.to_string_lossy().into_owned()) };
         let dst = d.join("ffmpeg").join("bin").join("ffmpeg.exe");
         if *src == dst { return Ok(dst.to_string_lossy().into_owned()); }
-        if fs::create_dir_all(dst.parent().unwrap_or(d)).is_ok() && fs::copy(src, &dst).is_ok() && works(&dst) {
-            return Ok(dst.to_string_lossy().into_owned());
+        if let Some(dst_dir) = dst.parent()
+            && fs::create_dir_all(dst_dir).is_ok()
+        {
+            let mut copied = fs::copy(src, &dst).is_ok();
+            // shared FFmpeg-Builds archives need their DLLs next to ffmpeg.exe
+            if copied && let Some(parent) = src.parent()
+                && let Ok(entries) = fs::read_dir(parent)
+            {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.as_path() == src.as_path() || !p.is_file() { continue; }
+                    let is_dll = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"));
+                    if is_dll && let Some(name) = p.file_name()
+                        && fs::copy(&p, dst_dir.join(name)).is_err()
+                    {
+                        copied = false;
+                        break;
+                    }
+                }
+            }
+            if copied && works(&dst) {
+                return Ok(dst.to_string_lossy().into_owned());
+            }
         }
         return Ok(src.to_string_lossy().into_owned());
     }
@@ -231,5 +256,9 @@ mod tests {
         // a real one, if this PC has it
         let real = own_dir().parent().unwrap().join("hlae").join("ffmpeg").join("bin").join("ffmpeg.exe");
         if real.exists() { assert!(works(&real)); }
+        let managed = own();
+        if let Some(p) = managed {
+            assert!(p.exists());
+        }
     }
 }

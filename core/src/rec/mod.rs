@@ -1,4 +1,5 @@
 // Rendering: HLAE + CS2 record the clips, ffmpeg builds the video.
+pub mod assets;
 pub mod crash;
 pub mod display;
 pub mod ffmpeg;

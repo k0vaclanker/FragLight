@@ -12,12 +12,13 @@ cargo build --release -p fraglight-engine
 The binary is `fraglight-engine` (`sidecar/src/main.rs`) and the package is a workspace member
 (`sidecar/Cargo.toml`). It depends only on `clipforge-core`, `serde` and `serde_json`.
 
-## No network / pinned assets
+## No hidden network / pinned assets
 
-The sidecar **never** downloads or updates anything. It does not call `ensure_hlae`,
-`ensure_ffmpeg`, `ensure_reshade` or any download/update helper, and it has no HTTP client
-dependency. DemoLab owns pinned HLAE/FFmpeg acquisition and passes explicit paths in every
-`record.start` request:
+The recording path (`record.start`, `record.cancel`, `shutdown`) **never** downloads, updates or
+calls network code. It does not call `ensure_hlae`, `ensure_ffmpeg`, `ensure_reshade`, core's
+asset module or any download helper, and the sidecar has no HTTP client dependency of its own
+(`clipforge-core` owns the explicit asset download/verification code). Record requests carry
+explicit paths:
 
 - `hlae.exe` and `hlae.dir` (the folder is validated, and `ffmpeg/ffmpeg.ini` is written there as
   `[Ffmpeg]\r\nPath=<ffmpeg.path>\r\n` so core/HLAE find the supplied ffmpeg);
@@ -31,6 +32,119 @@ The sidecar uses only the supplied paths. Demo paths inside `csgoDir` are passed
 `csgoDir/demolab_tmp/<sanitized-name>-<fnv1a64>.dem` for the run and removed on the terminal event
 (only files/links the sidecar created are removed).
 
+Only the explicit `assets.check` / `assets.update` methods described below may use the network
+(and `assets.status` is local-only). This is enforced by a static source test in `main.rs`: the
+record modules/path have no download/ensure/HTTP strings and the record start/cancel/shutdown code
+never references the asset module; core's `rec::render` never calls ensure/download/asset code.
+
+## Explicit asset management (`assets.*`, Slice 5)
+
+FragLight owns pulling/updating recording binaries because it owns recording; DemoLab owns
+verification/status UI and keeps its pinned bundled binaries as an offline baseline. The sidecar
+exposes three protocol methods (feature flag `assets` in `hello.features`):
+
+| Method | Network | Params | Result |
+| --- | --- | --- | --- |
+| `assets.status` | never (local-only) | `{ assetsDir?, hlaeDir?, ffmpegPath? }` | structured status |
+| `assets.check` | HLAE only (GitHub latest release); FFmpeg is local pinned manifest | `{ asset?: "hlae"\|"ffmpeg"\|"all", assetsDir?, hlaeDir?, ffmpegPath? }` | per-asset `current/latest/updateAvailable/url/sha256?...` |
+| `assets.update` | yes (explicit user action) | `{ asset?: "hlae"\|"ffmpeg"\|"all", assetsDir?, hlaeDir?, ffmpegPath?, force? }` | final status + `updated`/`skipped`/`managed` |
+
+Managed directories: `assetsDir` (if given) is the managed root, else the default
+`%LOCALAPPDATA%/clipforge` (or `std::env::temp_dir()/clipforge` when `LOCALAPPDATA` is unavailable).
+Managed layout:
+
+- `<root>/hlae` — `HLAE.exe`, `x64/AfxHookSource2.dll`, `changelog.xml`, `clipforge_version.txt`
+  (version tag written on install/update); managed HLAE also keeps `ffmpeg/bin` and
+  `ffmpeg/ffmpeg.ini` when present (preserved across HLAE updates).
+- `<root>/ffmpeg` — upstream FFmpeg-Builds layout: `bin/ffmpeg.exe` + DLLs + `LICENSE.txt`
+  (Linux manifest asset: `bin/ffmpeg`), plus `clipforge_version.txt` with the pinned manifest
+  version. Legacy flattened `<root>/ffmpeg/ffmpeg.exe` is still detected when inspecting status.
+
+`hlaeDir` / `ffmpegPath` are **inspection overrides** for status/check (and carried into the
+returned status of update); `assets.update` always installs into the managed root
+(`<assetsDir>/hlae`, `<assetsDir>/ffmpeg`) so it never overwrites bundled/custom files.
+
+Status shape (`assets.status`):
+
+```json
+{
+  "assetsDir": "C:\\Users\\me\\AppData\\Local\\clipforge",
+  "hlae": {
+    "dir": "C:\\Users\\me\\AppData\\Local\\clipforge\\hlae",
+    "path": "C:\\Users\\me\\AppData\\Local\\clipforge\\hlae\\HLAE.exe",
+    "installed": true,
+    "version": "v2.193.2",
+    "source": "managed",
+    "usable": true
+  },
+  "ffmpeg": {
+    "path": "C:\\Users\\me\\AppData\\Local\\clipforge\\ffmpeg\\bin\\ffmpeg.exe",
+    "installed": true,
+    "version": "N-130505-g065ec55e1d",
+    "source": "managed",
+    "usable": true
+  },
+  "pov": {
+    "available": true,
+    "path": "C:\\Users\\me\\AppData\\Local\\clipforge\\pov\\AfxHookSource2.dll"
+  }
+}
+```
+
+- `installed` means the executable exists; `usable` means executable/required files are present
+  (`HLAE.exe` + hook for HLAE, the ffmpeg executable for FFmpeg). `version` comes from
+  `clipforge_version.txt` (HLAE falls back to `changelog.xml`); missing metadata is `null`.
+  `source` is `managed` (inside the managed root), `custom` (override outside it) or `unknown`
+  (not installed). `path` is `null` when the executable is missing (except an explicit
+  `ffmpegPath` override, which is reported as supplied).
+- `pov` reports the patched `mirv_pov` hook availability from `pov/` next to the sidecar executable
+  or the dev `res/pov` folder; it never downloads. The hook is shipped with the sidecar/FragLight
+  repo (`res/pov/AfxHookSource2.dll`, pinned SHA-256 in `assets/PINS.json` and `res/pov/README.md`),
+  not fetched from a third party.
+
+Check shape (`assets.check`): `{ "hlae": { ... }, "ffmpeg": { ... } }` for `all`, or only the
+requested key for a single asset. Each entry has `{ current, latest, updateAvailable, url,
+sha256?, size?, verifiedBy?, error? }`.
+
+- **HLAE:** queries the official `advancedfx/advancedfx` latest release (GitHub API, with the
+  releases/latest redirect fallback). The checksum comes from the GitHub asset `digest`
+  (`sha256:...`) when present; otherwise from the pinned `assets/PINS.json` entry for that release.
+  Without a verifiable checksum `updateAvailable` is always `false` and an `error` explains why.
+  Network failure returns `{ current, latest: null, updateAvailable: false, url: null, error }`
+  without crashing or claiming an update.
+- **FFmpeg:** compares local version metadata with the pinned manifest in `assets/PINS.json`
+  (FFmpeg-Builds exact release, URL, size, SHA-256); no network and no unverified `latest` URL.
+- **Upstream sources:** HLAE from `https://github.com/advancedfx/advancedfx/releases`;
+  FFmpeg from the exact pinned FFmpeg-Builds release in `assets/PINS.json`
+  (`https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-21-12-44`,
+  `N-130505-g065ec55e1d`, win64 gpl-shared zip / linux64 gpl tar.xz with exact size + SHA-256).
+  Updating FFmpeg on Windows uses a fixed pinned archive; to move to a newer build, bump
+  `assets/PINS.json` deliberately.
+
+Update behavior (`assets.update`):
+
+- Downloads only from the verified upstream URL into a temporary sibling folder, checks exact
+  archive size and SHA-256 before unpacking (mismatch deletes the temp copy and fails), unpacks,
+  validates required files (`HLAE.exe` + `x64/AfxHookSource2.dll`, optional changelog tag match;
+  FFmpeg required file list and `ffmpeg -version` works), writes `clipforge_version.txt`, then
+  atomically swaps directories (`<dir>.old` backup, old copy restored on failure).
+- HLAE update preserves the old copy's `ffmpeg/bin` and `ffmpeg/ffmpeg.ini`; FFmpeg lives in its
+  own managed directory, so updating HLAE never drops managed FFmpeg. If HLAE is busy/locked (CS2
+  running), the old copy stays untouched and the error says to close CS2. The FFmpeg update path
+  is pinned to `assets/PINS.json`; updating to a newer FFmpeg build means bumping the manifest in
+  a FragLight release. A CS2 update breaking HLAE is fixed by running `assets.update` for `hlae`
+  to pull the latest official release once it has a verifiable digest.
+- Up-to-date assets are skipped unless `force: true`; the result is the final status plus
+  `updated: ["hlae"|"ffmpeg"]`, `skipped: [...]` and a `managed` summary of the managed paths.
+  Errors return `{ ok: false, error: { code: "asset_update_failed", message } }` and never leave a
+  half-installed asset.
+- Progress events are emitted live on stdout (protocol-only) during the synchronous call:
+  `{"event":"assets.progress","params":{"asset":"hlae","step":"download","done":123,"total":456,"progress":0.27}}`
+  (`done`/`total` bytes, `progress` clamped 0..1; steps include `check`, `download`, `verify`,
+  `extract`, `verify_executable`, `install`, `complete`, `error`), plus optional
+  `{"event":"assets.log","params":{"asset":"hlae","message":"..."}}`. These never interfere with
+  `record.*` events or terminal record gating.
+
 ## Protocol v1
 
 Transport: newline-delimited UTF-8 JSON objects. Requests come from stdin; responses and async
@@ -43,18 +157,22 @@ Requests:
 {"id":1,"method":"hello","params":{}}
 {"id":2,"method":"record.start","params":{ "...RecordingRequest..." }}
 {"id":3,"method":"record.cancel","params":{"runId":"r1"}}
-{"id":4,"method":"shutdown","params":{}}
+{"id":4,"method":"assets.status","params":{"assetsDir":"..."}}
+{"id":5,"method":"assets.check","params":{"asset":"all"}}
+{"id":6,"method":"assets.update","params":{"asset":"hlae"}}
+{"id":7,"method":"shutdown","params":{}}
 ```
 
 Responses:
 
 ```json
-{"id":1,"ok":true,"result":{"protocol":1,"engine":"fraglight-sidecar","version":"0.28.0","features":["record","autoStart","pov-target"]}}
+{"id":1,"ok":true,"result":{"protocol":1,"engine":"fraglight-sidecar","version":"0.28.0","features":["record","autoStart","pov-target","assets"]}}
 {"id":2,"ok":true,"result":{"runId":"r1"}}
 {"id":2,"ok":false,"error":{"code":"invalid_request","message":"..."}}
 ```
 
-Error codes: `invalid_json`, `invalid_request`, `unknown_method`, `busy`, `start_failed`.
+Error codes: `invalid_json`, `invalid_request`, `unknown_method`, `busy`, `start_failed`,
+`asset_update_failed`, `assets_failed`.
 
 `record.start` validates the `RecordingRequest` schema and supplied paths, creates the work dir
 (`workDir/parts` cleared for a fresh run), writes `hlae.dir/ffmpeg/ffmpeg.ini`, prepares demo links
@@ -169,8 +287,9 @@ metadata, so clips with different presets can live in one job with deterministic
 - **`voiceTail`** requires a non-`none` voice mode and clip round metadata (`endsRound: true`,
   `respawn`, optional `nextStart`/`tailSecs`); otherwise it warns and skips the reaction tail.
 - `fixDemo: false` is always sent; the sidecar never runs `fixdemo.cjs`, never modifies the original
-  demo, and never calls network/download/update functions. `-insecure` HLAE/CS2 injection is the
-  expected recording setup, not a sidecar download.
+  demo, and the record path never calls network/download/update functions (only explicit
+  `assets.check`/`assets.update` may network). `-insecure` HLAE/CS2 injection is the expected
+  recording setup, not a sidecar download.
 
 ## Camera presets (Slice 4B)
 
@@ -314,10 +433,12 @@ both in `camera.warnings` and through the existing `record.warning` event + term
 
 ## Tests
 
-Unit tests live beside the code (`core/src/rec/render.rs`, `sidecar/src/*.rs`) and cover auto-start
+Unit tests live beside the code (`core/src/rec/render.rs`, `core/src/rec/assets.rs`,
+`core/src/rec/hlae.rs`, `sidecar/src/*.rs`) and cover auto-start
 /manual cfg generation, POV pre-command ordering/lock/name fallback, slot validation, setup
 commands, request→job mapping, camera preset/anchor parsing, planner/XML determinism and bounds,
 fail-soft POV fallback + warnings, `record.done` camera metadata mapping, insert `rec_mult` and
 per-clip `mirv_fov` restore + generated insert XML cfg files, demo-path prep/cleanup, `ffmpeg.ini`,
-protocol serialization and a static no-network/no-download assertion for the sidecar (including
-`camera.rs`).
+protocol serialization, explicit asset status/check/update verification/atomic swap/preservation,
+`assets.progress`/`assets.log` event shapes, manifest/POV-hash pins, and a static no-hidden-network
+assertion (record path vs asset module, sidecar dependency checks, core `rec::render` checks).

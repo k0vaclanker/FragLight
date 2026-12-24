@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "hlae": {
+    "source": "https://github.com/advancedfx/advancedfx",
+    "releaseApi": "https://api.github.com/repos/advancedfx/advancedfx/releases/latest",
+    "releases": {
+      "v2.193.2": {
+        "asset": "hlae_2_193_2.zip",
+        "url": "https://github.com/advancedfx/advancedfx/releases/download/v2.193.2/hlae_2_193_2.zip",
+        "size": 9137061,
+        "sha256": "44eec643c4abbe2965b17a0b5e0a9afce5cb77f437b1907a5dd359c021e0dd86"
+      }
+    }
+  },
+  "ffmpeg": {
+    "source": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-21-12-44",
+    "version": "N-130505-g065ec55e1d",
+    "license": "GPLv3",
+    "assets": {
+      "win32": {
+        "archive": "ffmpeg-N-130505-g065ec55e1d-win64-gpl-shared.zip",
+        "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-21-12-44/ffmpeg-N-130505-g065ec55e1d-win64-gpl-shared.zip",
+        "size": 92959975,
+        "sha256": "81085b0f9ab1bebfa9cb4431d81a3843213ceac813d132cb05ac94510ae26117",
+        "root": "ffmpeg-N-130505-g065ec55e1d-win64-gpl-shared",
+        "executable": "bin/ffmpeg.exe",
+        "files": [
+          "bin/ffmpeg.exe",
+          "bin/avcodec-63.dll",
+          "bin/avdevice-63.dll",
+          "bin/avfilter-12.dll",
+          "bin/avformat-63.dll",
+          "bin/avutil-61.dll",
+          "bin/swresample-7.dll",
+          "bin/swscale-10.dll",
+          "LICENSE.txt"
+        ]
+      },
+      "linux": {
+        "archive": "ffmpeg-N-130505-g065ec55e1d-linux64-gpl.tar.xz",
+        "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-21-12-44/ffmpeg-N-130505-g065ec55e1d-linux64-gpl.tar.xz",
+        "size": 65144148,
+        "sha256": "097ae9eb4215e26109643a845649faa13fa54777fb9fae33431737f248ae1898",
+        "root": "ffmpeg-N-130505-g065ec55e1d-linux64-gpl",
+        "executable": "bin/ffmpeg",
+        "files": ["bin/ffmpeg", "LICENSE.txt"]
+      }
+    }
+  },
+  "pov": {
+    "version": "hlae-v2.193.2-mirv_pov+clipforge-parts",
+    "file": "res/pov/AfxHookSource2.dll",
+    "sha256": "3f4bbbefcfb429608bf4fcaebd1e890a0ceb3833c202faf425078567db0f9a10",
+    "license": "MIT / HLAE (see res/pov/LICENSE-HLAE.txt)",
+    "note": "Patched AfxHookSource2.dll from advancedfx/advancedfx v2.193.2 + #1174 + clipforge-parts.patch; shipped with the sidecar/FragLight repo, never downloaded."
+  }
+}

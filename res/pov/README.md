@@ -3,6 +3,8 @@
 The CS2 hook of HLAE (https://github.com/advancedfx/advancedfx, MIT license, see LICENSE-HLAE.txt),
 built from tag v2.193.2 with the `mirv_pov` commits of advancedfx/advancedfx#1174 applied on top.
 Used only by the "As in game" HUD mode (core/src/rec/pov.rs); the user's own HLAE install is left as is.
+Pinned in `assets/PINS.json` (SHA-256 `3f4bbbefcfb429608bf4fcaebd1e890a0ceb3833c202faf425078567db0f9a10`); the
+sidecar packages this file as `pov/AfxHookSource2.dll` next to the executable and never downloads it.
 
 clipforge-parts.patch:
 - adds `mirv_pov_parts <mask>` (which parts `mirv_pov true` turns on; the TeamHealth hooks are split

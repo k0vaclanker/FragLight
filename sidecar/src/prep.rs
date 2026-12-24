@@ -379,6 +379,20 @@ fn prepare_hud_frames(req: &RecordingRequest, job: &mut Value, warnings: &mut Ve
     }
 }
 
+// Registers the packaged `pov/` hook next to the sidecar executable (core falls back to dev
+// `res/pov` when this is absent). Local-only; never downloads anything.
+pub fn configure_pov_dir() {
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|p| p.to_path_buf()))
+    {
+        let pov = dir.join("pov");
+        if pov.is_dir() {
+            clipforge_core::rec::pov::set_pov_dir(pov);
+        }
+    }
+}
+
 // Applies request-specific helper paths to core globals; all are optional and never required for POV.
 pub fn configure_core_helpers(req: &RecordingRequest) -> Vec<String> {
     let mut warnings = Vec::new();
@@ -427,15 +441,7 @@ pub fn configure_core_helpers(req: &RecordingRequest) -> Vec<String> {
         None => clipforge_core::rec::render::clear_parser_dir(),
     }
     // POV hook resources are optional (only needed for hud="game"/camera features); use them only when present.
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|p| p.to_path_buf()))
-    {
-        let pov = dir.join("pov");
-        if pov.is_dir() {
-            clipforge_core::rec::pov::set_pov_dir(pov);
-        }
-    }
+    configure_pov_dir();
     warnings
 }
 
