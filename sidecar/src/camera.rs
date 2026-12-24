@@ -529,7 +529,12 @@ pub fn parse_camera_anchors(raw: &Value) -> Result<CameraAnchors, String> {
             "cameraAnchors.anchor.attackerSlot",
         )?,
         victim_slot: opt_slot(anchor_map, "victimSlot", "cameraAnchors.anchor.victimSlot")?,
-        kill_index: opt_u32(anchor_map, "killIndex", "cameraAnchors.anchor.killIndex")?,
+        // DemoLab uses -1 for "no kill in this clip"; treat it as absent.
+        kill_index: match anchor_map.get("killIndex") {
+            None | Some(Value::Null) => None,
+            Some(value) if value.as_i64() == Some(-1) => None,
+            Some(value) => Some(as_u32_value(value, "cameraAnchors.anchor.killIndex")?),
+        },
     };
     let round = match map.get("round") {
         None | Some(Value::Null) => None,
