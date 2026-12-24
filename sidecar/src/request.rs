@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use clipforge_core::rec::render::{clip_spec_target, validate_spec_target};
+use clipforge_core::rec::render::validate_spec_target;
 
 pub const STEAM64_BASE: u64 = 76561197960265728;
 pub const DEFAULT_FOV: u32 = 90;
@@ -103,10 +103,13 @@ pub struct JobSpec {
     pub id: String,
     pub demo_path: String,
     #[serde(default)]
+    #[allow(dead_code)]
     pub demo_id: Option<String>,
     #[serde(default)]
+    #[allow(dead_code)]
     pub map: Option<String>,
     #[serde(default)]
+    #[allow(dead_code)]
     pub tickrate: Option<u32>,
     #[serde(default)]
     pub player: PlayerSpec,
@@ -119,6 +122,7 @@ pub struct JobSpec {
 pub struct ClipSpec {
     pub id: String,
     #[serde(default)]
+    #[allow(dead_code)]
     pub candidate_id: Option<String>,
     pub round: u32,
     pub start_tick: u32,
@@ -128,6 +132,7 @@ pub struct ClipSpec {
     #[serde(default)]
     pub kills: Option<Vec<KillSpec>>,
     #[serde(default)]
+    #[allow(dead_code)]
     pub preset: Option<Value>,
 }
 
@@ -160,7 +165,7 @@ pub fn csgo_dir(req: &RecordingRequest) -> PathBuf {
 }
 
 pub fn cs2_exe_path(dir: &str) -> String {
-    let base = dir.trim().trim_end_matches(|c| c == '/' || c == '\\');
+    let base = dir.trim().trim_end_matches(['/', '\\']);
     if base.is_empty() {
         "game/bin/win64/cs2.exe".into()
     } else {
@@ -426,12 +431,11 @@ pub fn normalize_lexical(path: &str) -> String {
 
 pub fn strip_dem_extension(path: &str) -> String {
     let norm = path.replace('\\', "/");
-    if norm.len() >= 4 {
-        if let Some(tail) = norm.get(norm.len() - 4..) {
-            if tail.eq_ignore_ascii_case(".dem") {
-                return norm[..norm.len() - 4].to_string();
-            }
-        }
+    if norm.len() >= 4
+        && let Some(tail) = norm.get(norm.len() - 4..)
+        && tail.eq_ignore_ascii_case(".dem")
+    {
+        return norm[..norm.len() - 4].to_string();
     }
     norm
 }

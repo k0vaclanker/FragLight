@@ -189,7 +189,7 @@ fn cleanup_shared_temp(temp: &SharedTemp) {
         Ok(g) => g,
         Err(poison) => poison.into_inner(),
     };
-    prep::cleanup_temp(&mut *guard);
+    prep::cleanup_temp(&mut guard);
 }
 
 enum Terminal {
@@ -387,15 +387,16 @@ fn start_record(state: &AppState, req: &Request) -> Outcome {
     ));
 
     // Close an existing CS2 first when allowed; otherwise core returns a clear "CS2 is already running" error.
-    if recording.options.close_running_cs2 && clipforge_core::rec::render::cs2_running() {
-        if let Err(e) = clipforge_core::rec::render::close_cs2() {
-            cleanup_shared_temp(&temp);
-            return Outcome::response(protocol::err(
-                id,
-                "start_failed",
-                &format!("couldn't close running CS2: {e}"),
-            ));
-        }
+    if recording.options.close_running_cs2
+        && clipforge_core::rec::render::cs2_running()
+        && let Err(e) = clipforge_core::rec::render::close_cs2()
+    {
+        cleanup_shared_temp(&temp);
+        return Outcome::response(protocol::err(
+            id,
+            "start_failed",
+            &format!("couldn't close running CS2: {e}"),
+        ));
     }
 
     let active_run = ActiveRun {
