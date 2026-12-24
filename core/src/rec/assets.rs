@@ -497,6 +497,15 @@ fn validate_asset_target(asset: &'static str, target: &AssetTarget) -> Result<As
             {
                 return Err("hlae target platform must be win32".into());
             }
+            let expected_archive = format!(
+                "hlae_{}.zip",
+                version.trim_start_matches(['v', 'V']).replace('.', "_")
+            );
+            if !url.ends_with(&format!("/{expected_archive}")) {
+                return Err(format!(
+                    "hlae target URL archive must be {expected_archive} for version {version}"
+                ));
+            }
             let files = if target.files.is_empty() {
                 hlae_required_files()
             } else {
