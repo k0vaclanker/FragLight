@@ -201,14 +201,34 @@ fn clamped_number(value: Option<&Value>, min: f64, max: f64, default: f64) -> f6
         .unwrap_or(default)
 }
 
-/// Parses the whitelisted `clip.preset.camera` bag. Missing/unknown mode resolves to `None`
-/// (POV-only parity); invalid individual values are stripped/clamped deterministically, and
-/// unknown keys (raw XML, console commands, etc.) are never carried through.
-pub fn parse_camera(preset: Option<&Value>) -> Option<CameraSpec> {
-    let bag = preset
-        .and_then(Value::as_object)
-        .and_then(|p| p.get("camera"))
-        .and_then(Value::as_object)?;
+pub const CAMERA_SPEED_MIN: f64 = 0.25;
+pub const CAMERA_SPEED_MAX: f64 = 1.0;
+pub const CAMERA_SPEED_DEFAULT: f64 = 0.4;
+pub const MAX_CAMERA_PHASES: usize = 3;
+
+impl Default for CameraSpec {
+    fn default() -> Self {
+        CameraSpec {
+            mode: CameraMode::Orbit,
+            anchor: AnchorKind::LastKill,
+            target: TargetKind::Victim,
+            start_delay_sec: 0.15,
+            duration_sec: 1.4,
+            distance: 140.0,
+            height: 50.0,
+            orbit_deg: 120.0,
+            yaw_offset_deg: 0.0,
+            pan_deg: 90.0,
+            fov_start: 90.0,
+            fov_end: 70.0,
+            easing: Easing::EaseOut,
+            speed: CAMERA_SPEED_DEFAULT,
+            push_in: 0.88,
+        }
+    }
+}
+
+fn parse_camera_bag(bag: &serde_json::Map<String, Value>) -> Option<CameraSpec> {
     let mode_name = enum_value(bag.get("mode"), &CAMERA_MODES)?;
     let mode = CameraMode::parse(&mode_name)?;
     let anchor_name =
@@ -240,8 +260,111 @@ pub fn parse_camera(preset: Option<&Value>) -> Option<CameraSpec> {
         fov_start: clamped_number(bag.get("fovStart"), 40.0, 110.0, 90.0),
         fov_end: clamped_number(bag.get("fovEnd"), 40.0, 110.0, 70.0),
         easing,
-        speed: clamped_number(bag.get("speed"), 0.25, 1.0, 0.4),
+        speed: clamped_number(
+            bag.get("speed"),
+            CAMERA_SPEED_MIN,
+            CAMERA_SPEED_MAX,
+            CAMERA_SPEED_DEFAULT,
+        ),
         push_in: clamped_number(bag.get("pushIn"), 0.7, 1.0, 0.88),
+    })
+}
+
+/// Parses the whitelisted `clip.preset.camera` bag. Missing/unknown mode resolves to `None`
+/// (POV-only parity); invalid individual values are stripped/clamped deterministically, and
+/// unknown keys (raw XML, console commands, etc.) are never carried through.
+pub fn parse_camera(preset: Option<&Value>) -> Option<CameraSpec> {
+    let bag = preset
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("camera"))
+        .and_then(Value::as_object)?;
+    parse_camera_bag(bag)
+}
+
+/// Result of parsing `clip.preset.camera`: either the legacy single-phase bag (byte-identical
+/// behavior) or an explicit bounded `camera.phases` list (1..=3 entries). Unknown/invalid phase
+/// entries are skipped deterministically with warnings; raw keys are never carried through.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraPlanSpec {
+    pub phases: Vec<CameraSpec>,
+    pub explicit_phases: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Parses either a single legacy camera bag or `camera.phases` (1..=3 bounded phase bags).
+pub fn parse_camera_phases(preset: Option<&Value>) -> Option<CameraPlanSpec> {
+    let bag = preset
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("camera"))
+        .and_then(Value::as_object)?;
+    if let Some(phases_value) = bag.get("phases") {
+        let mut warnings = Vec::new();
+        match phases_value.as_array() {
+            Some(list) if !list.is_empty() => {
+                let mut phases = Vec::new();
+                for (idx, entry) in list.iter().enumerate() {
+                    if idx >= MAX_CAMERA_PHASES {
+                        warnings.push(format!(
+                            "camera supports at most {MAX_CAMERA_PHASES} phases; ignoring extra phases"
+                        ));
+                        break;
+                    }
+                    let Some(entry_bag) = entry.as_object() else {
+                        warnings.push(format!(
+                            "camera phase {} must be an object; ignoring phase",
+                            idx + 1
+                        ));
+                        continue;
+                    };
+                    match parse_camera_bag(entry_bag) {
+                        Some(spec) => phases.push(spec),
+                        None => warnings.push(format!(
+                            "camera phase {} has a missing or unknown mode; ignoring phase",
+                            idx + 1
+                        )),
+                    }
+                }
+                if phases.is_empty() {
+                    if let Some(single) = parse_camera_bag(bag) {
+                        warnings.push(
+                            "camera phases contained no valid phase; falling back to the single camera bag"
+                                .to_string(),
+                        );
+                        return Some(CameraPlanSpec {
+                            phases: vec![single],
+                            explicit_phases: false,
+                            warnings,
+                        });
+                    }
+                    return None;
+                }
+                return Some(CameraPlanSpec {
+                    phases,
+                    explicit_phases: true,
+                    warnings,
+                });
+            }
+            Some(_) => warnings.push(
+                "camera phases must be a non-empty array; falling back to the single camera bag"
+                    .to_string(),
+            ),
+            None => warnings.push(
+                "camera phases must be an array; falling back to the single camera bag".to_string(),
+            ),
+        }
+        if let Some(single) = parse_camera_bag(bag) {
+            return Some(CameraPlanSpec {
+                phases: vec![single],
+                explicit_phases: false,
+                warnings,
+            });
+        }
+        return None;
+    }
+    parse_camera_bag(bag).map(|spec| CameraPlanSpec {
+        phases: vec![spec],
+        explicit_phases: false,
+        warnings: Vec::new(),
     })
 }
 
@@ -609,14 +732,19 @@ pub struct CameraMetadata {
     pub geometry_used: bool,
     pub plan_hash: String,
     pub warnings: Vec<String>,
+    /// Present only for explicit bounded multi-phase plans (`camera.phases`): per-phase metadata
+    /// in request phase order. Legacy single-phase metadata omits this key for byte parity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phases: Option<Vec<CameraMetadata>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlannedInsert {
     pub kill: u32,
     pub from: u32,
     pub to: u32,
     pub xml: String,
+    pub speed: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -748,6 +876,7 @@ fn base_metadata(spec: &CameraSpec) -> CameraMetadata {
         geometry_used: false,
         plan_hash: String::new(),
         warnings: Vec::new(),
+        phases: None,
     }
 }
 
@@ -1411,7 +1540,133 @@ pub fn plan_clip_camera(
             from: start,
             to: end,
             xml,
+            speed: spec.speed,
         }),
+        warnings,
+    }
+}
+
+/// Result of planning one clip's camera (single legacy phase or bounded multi-phase list).
+#[derive(Debug, Clone)]
+pub struct CameraBatchPlan {
+    pub metadata: CameraMetadata,
+    pub inserts: Vec<PlannedInsert>,
+    pub warnings: Vec<String>,
+}
+
+/// Deterministic planner for legacy single-phase and bounded multi-phase camera specs.
+/// Phases are planned independently; failed phases fail soft per phase, overlapping phase windows
+/// are skipped with a warning, and accepted inserts are emitted in kill order for core splicing.
+pub fn plan_clip_camera_batch(
+    parsed: &CameraPlanSpec,
+    anchors_raw: Option<&Value>,
+    ctx: &CameraCtx<'_>,
+) -> CameraBatchPlan {
+    if !parsed.explicit_phases && parsed.phases.len() == 1 {
+        let plan = plan_clip_camera(&parsed.phases[0], anchors_raw, ctx);
+        let mut warnings = parsed.warnings.clone();
+        warnings.extend(plan.warnings.iter().cloned());
+        let mut metadata = plan.metadata;
+        metadata.warnings = warnings.clone();
+        return CameraBatchPlan {
+            metadata,
+            inserts: plan.insert.into_iter().collect(),
+            warnings,
+        };
+    }
+    if parsed.phases.is_empty() {
+        let spec = CameraSpec::default();
+        let mut metadata = base_metadata(&spec);
+        let mut warnings = parsed.warnings.clone();
+        warnings.push("camera phases list is empty; falling back to POV".to_string());
+        metadata.fallback = true;
+        metadata.take = "pov".to_string();
+        metadata.warnings = warnings.clone();
+        metadata.plan_hash = plan_hash_string(&spec, None, None, None, None, &warnings);
+        return CameraBatchPlan {
+            metadata,
+            inserts: Vec::new(),
+            warnings,
+        };
+    }
+    let n = parsed.phases.len();
+    let mut phase_plans: Vec<CameraPlan> = Vec::with_capacity(n);
+    let mut phase_warnings_all: Vec<String> = Vec::new();
+    for (idx, spec) in parsed.phases.iter().enumerate() {
+        let plan = plan_clip_camera(spec, anchors_raw, ctx);
+        let mut meta = plan.metadata;
+        let mut prefixed = Vec::with_capacity(plan.warnings.len());
+        for warning in &plan.warnings {
+            let line = format!("camera phase {}: {warning}", idx + 1);
+            prefixed.push(line);
+        }
+        meta.warnings = prefixed.clone();
+        phase_warnings_all.extend(prefixed);
+        phase_plans.push(CameraPlan {
+            metadata: meta,
+            insert: plan.insert,
+            warnings: Vec::new(),
+        });
+    }
+    let mut warnings = parsed.warnings.clone();
+    warnings.extend(phase_warnings_all);
+    let mut accepted: Vec<(usize, PlannedInsert)> = Vec::new();
+    for (idx, plan) in phase_plans.iter_mut().enumerate() {
+        let Some(insert) = plan.insert.clone() else {
+            continue;
+        };
+        let overlaps = accepted
+            .iter()
+            .any(|(_, earlier)| insert.from < earlier.to && earlier.from < insert.to);
+        if overlaps {
+            let msg = format!(
+                "camera phase {}: window [{}..{}] overlaps an earlier camera phase window; ignoring phase",
+                idx + 1,
+                insert.from,
+                insert.to
+            );
+            warnings.push(msg.clone());
+            plan.metadata.used = false;
+            plan.metadata.fallback = true;
+            plan.metadata.take = "pov".to_string();
+            plan.metadata.warnings.push(msg);
+            plan.insert = None;
+        } else {
+            accepted.push((idx, insert));
+        }
+    }
+    accepted.sort_by_key(|(idx, ins)| (ins.kill, ins.from, ins.to, *idx));
+    let inserts: Vec<PlannedInsert> = accepted.into_iter().map(|(_, ins)| ins).collect();
+    let used = !inserts.is_empty();
+    let rep_idx = phase_plans
+        .iter()
+        .position(|plan| plan.metadata.used)
+        .unwrap_or(0);
+    let mut metadata = phase_plans[rep_idx].metadata.clone();
+    metadata.used = used;
+    metadata.fallback = !used;
+    metadata.take = if used {
+        "insert".to_string()
+    } else {
+        "pov".to_string()
+    };
+    metadata.warnings = warnings.clone();
+    metadata.phases = Some(phase_plans.iter().map(|p| p.metadata.clone()).collect());
+    let mut canonical = format!("phases={n};");
+    for warning in &parsed.warnings {
+        canonical.push_str(&format!("parse={warning};"));
+    }
+    for plan in &phase_plans {
+        canonical.push_str(&plan.metadata.plan_hash);
+        canonical.push(';');
+        for warning in &plan.metadata.warnings {
+            canonical.push_str(&format!("warn={warning};"));
+        }
+    }
+    metadata.plan_hash = format!("{:016x}", fnv1a64(canonical.as_bytes()));
+    CameraBatchPlan {
+        metadata,
+        inserts,
         warnings,
     }
 }
@@ -2012,6 +2267,217 @@ mod tests {
         assert!(plan.metadata.geometry_used);
         assert!(!plan.warnings.iter().any(|w| w.contains("geometryPath")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn camera_phases_parser_bounds_skips_and_warns() {
+        // explicit phases: parsed with the same bounded bag rules, capped at 3 with warnings
+        let parsed = parse_camera_phases(Some(&json!({
+            "camera": {
+                "mode": "static",
+                "phases": [
+                    { "mode": "orbit", "anchor": "last-kill", "target": "victim", "speed": 0.7, "xml": "<raw/>", "commands": ["quit"] },
+                    { "mode": "static", "anchor": "clip-end", "target": "world" },
+                    { "mode": "zoom", "anchor": "victim-death", "target": "killer" },
+                    { "mode": "pan", "anchor": "last-kill" }
+                ]
+            }
+        })))
+        .expect("phases");
+        assert!(parsed.explicit_phases);
+        assert_eq!(parsed.phases.len(), 3);
+        assert_eq!(parsed.phases[0].mode, CameraMode::Orbit);
+        assert_eq!(parsed.phases[0].speed, 0.7);
+        assert_eq!(parsed.phases[1].anchor, AnchorKind::ClipEnd);
+        assert_eq!(parsed.phases[2].mode, CameraMode::Zoom);
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|w| w.contains("at most 3 phases")),
+            "{:?}",
+            parsed.warnings
+        );
+
+        // invalid entries are skipped deterministically with per-entry warnings
+        let parsed = parse_camera_phases(Some(&json!({
+            "camera": { "phases": [
+                { "mode": "orbit" },
+                { "mode": "nope" },
+                "bad"
+            ] }
+        })))
+        .expect("valid phases");
+        assert_eq!(parsed.phases.len(), 1);
+        assert_eq!(parsed.phases[0].mode, CameraMode::Orbit);
+        assert!(parsed.warnings.iter().any(|w| w.contains("phase 2")));
+        assert!(parsed.warnings.iter().any(|w| w.contains("phase 3")));
+
+        // empty/malformed phases fall back to the single top-level bag with a warning
+        let parsed = parse_camera_phases(Some(&json!({
+            "camera": { "mode": "orbit", "phases": [] }
+        })))
+        .expect("single fallback");
+        assert!(!parsed.explicit_phases);
+        assert_eq!(parsed.phases.len(), 1);
+        assert_eq!(parsed.phases[0].mode, CameraMode::Orbit);
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|w| w.contains("single camera bag"))
+        );
+        assert!(parse_camera_phases(Some(&json!({"camera": {"phases": []}}))).is_none());
+        assert!(
+            parse_camera_phases(Some(&json!({
+                "camera": { "phases": [{ "mode": "nope" }] }
+            })))
+            .is_none()
+        );
+        // legacy single bag keeps explicit_phases false and no warnings
+        let parsed = parse_camera_phases(Some(&json!({"camera": {"mode": "chase"}}))).unwrap();
+        assert!(!parsed.explicit_phases);
+        assert!(parsed.warnings.is_empty());
+        assert_eq!(parsed.phases[0].target, TargetKind::Killer);
+    }
+
+    #[test]
+    fn multi_phase_plan_is_deterministic_and_sorted_by_kill() {
+        let parsed = parse_camera_phases(Some(&json!({
+            "camera": { "phases": [
+                {
+                    "mode": "static", "anchor": "clip-end", "target": "victim",
+                    "startDelaySec": 0.0, "durationSec": 0.5, "speed": 0.25
+                },
+                {
+                    "mode": "orbit", "anchor": "last-kill", "target": "victim",
+                    "startDelaySec": 0.0, "durationSec": 0.5, "speed": 0.7
+                }
+            ] }
+        })))
+        .unwrap();
+        let a = plan_clip_camera_batch(&parsed, Some(&base_anchors()), &ctx());
+        let b = plan_clip_camera_batch(&parsed, Some(&base_anchors()), &ctx());
+        assert!(a.metadata.used);
+        assert!(!a.metadata.fallback);
+        assert_eq!(a.metadata.take, "insert");
+        assert_eq!(a.metadata.plan_hash, b.metadata.plan_hash);
+        assert_eq!(a.metadata.plan_hash.len(), 16);
+        assert_eq!(a.inserts, b.inserts);
+        // inserts are emitted in deterministic kill order even though phase 1 is clip-end (2200)
+        assert_eq!(a.inserts.len(), 2);
+        assert_eq!(a.inserts[0].kill, 1500);
+        assert_eq!(a.inserts[0].speed, 0.7);
+        assert_eq!(a.inserts[1].kill, 2200);
+        assert_eq!(a.inserts[1].speed, 0.25);
+        assert_ne!(a.inserts[0].xml, a.inserts[1].xml);
+        let phases = a.metadata.phases.as_ref().expect("phases metadata");
+        assert_eq!(phases.len(), 2);
+        assert!(phases[0].used && phases[1].used);
+        assert_eq!(phases[0].mode, "static");
+        assert_eq!(phases[1].mode, "orbit");
+        // top-level representative metadata is the first accepted phase in request order
+        assert_eq!(a.metadata.mode, "static");
+        assert_eq!(a.metadata.anchor_tick, Some(2200));
+        let meta = serde_json::to_value(&a.metadata).unwrap();
+        assert_eq!(meta["phases"].as_array().unwrap().len(), 2);
+        assert_eq!(meta["phases"][0]["mode"], "static");
+        assert_eq!(meta["phases"][1]["mode"], "orbit");
+        assert_eq!(meta["used"], true);
+    }
+
+    #[test]
+    fn multi_phase_missing_anchors_and_overlap_fail_soft_with_warnings() {
+        let parsed = parse_camera_phases(Some(&json!({
+            "camera": { "phases": [
+                { "mode": "orbit", "anchor": "last-kill", "target": "victim", "startDelaySec": 0.0, "durationSec": 0.5 },
+                { "mode": "zoom", "anchor": "last-kill", "target": "victim", "startDelaySec": 0.0, "durationSec": 0.5 }
+            ] }
+        })))
+        .unwrap();
+        // missing anchors: both phases fall back to POV with phase-prefixed warnings
+        let no_anchors = plan_clip_camera_batch(&parsed, None, &ctx());
+        assert!(!no_anchors.metadata.used);
+        assert!(no_anchors.metadata.fallback);
+        assert_eq!(no_anchors.metadata.take, "pov");
+        assert!(no_anchors.inserts.is_empty());
+        assert_eq!(no_anchors.metadata.phases.as_ref().unwrap().len(), 2);
+        assert!(
+            no_anchors
+                .warnings
+                .iter()
+                .any(|w| w.contains("camera phase 1:") && w.contains("falling back to POV"))
+        );
+        assert!(
+            no_anchors
+                .warnings
+                .iter()
+                .any(|w| w.contains("camera phase 2:") && w.contains("falling back to POV"))
+        );
+        assert_eq!(no_anchors.metadata.warnings, no_anchors.warnings);
+
+        // overlapping windows: phase 2 is skipped with a warning, phase 1 remains usable
+        let overlap = plan_clip_camera_batch(&parsed, Some(&base_anchors()), &ctx());
+        assert!(overlap.metadata.used);
+        assert!(!overlap.metadata.fallback);
+        assert_eq!(overlap.inserts.len(), 1);
+        assert_eq!(overlap.inserts[0].kill, 1500);
+        assert_eq!(overlap.inserts[0].speed, CAMERA_SPEED_DEFAULT);
+        let phases = overlap.metadata.phases.as_ref().unwrap();
+        assert!(phases[0].used);
+        assert!(!phases[1].used && phases[1].fallback);
+        assert_eq!(phases[1].take, "pov");
+        assert!(
+            overlap
+                .warnings
+                .iter()
+                .any(|w| w.contains("camera phase 2:") && w.contains("overlaps"))
+        );
+
+        // parse warnings from the bounded phase parser surface in plan metadata/warnings
+        let capped = parse_camera_phases(Some(&json!({
+            "camera": { "phases": [
+                { "mode": "orbit", "anchor": "last-kill", "target": "victim" },
+                { "mode": "pan", "anchor": "clip-end", "target": "victim" },
+                { "mode": "zoom", "anchor": "round-end", "target": "victim" },
+                { "mode": "static", "anchor": "respawn", "target": "victim" }
+            ] }
+        })))
+        .unwrap();
+        let plan = plan_clip_camera_batch(&capped, Some(&base_anchors()), &ctx());
+        assert!(plan.warnings.iter().any(|w| w.contains("at most 3 phases")));
+        assert!(
+            plan.metadata
+                .warnings
+                .iter()
+                .any(|w| w.contains("at most 3 phases"))
+        );
+    }
+
+    #[test]
+    fn single_phase_batch_keeps_legacy_metadata_and_insert_speed_default() {
+        let parsed = parse_camera_phases(Some(&json!({
+            "camera": {
+                "mode": "orbit", "anchor": "last-kill", "target": "victim",
+                "startDelaySec": 0.0, "durationSec": 1.0, "pushIn": 1.0
+            }
+        })))
+        .unwrap();
+        let legacy = plan_clip_camera(&parsed.phases[0], Some(&base_anchors()), &ctx());
+        let batch = plan_clip_camera_batch(&parsed, Some(&base_anchors()), &ctx());
+        assert_eq!(
+            serde_json::to_value(&batch.metadata).unwrap(),
+            serde_json::to_value(&legacy.metadata).unwrap()
+        );
+        assert!(
+            serde_json::to_value(&batch.metadata)
+                .unwrap()
+                .get("phases")
+                .is_none()
+        );
+        assert_eq!(batch.inserts, legacy.insert.into_iter().collect::<Vec<_>>());
+        assert_eq!(batch.inserts[0].speed, CAMERA_SPEED_DEFAULT);
+        assert_eq!(batch.warnings, legacy.warnings);
     }
 
     #[test]

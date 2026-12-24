@@ -6,9 +6,10 @@
 //! 192 ticks = 3 s at 64 tick) starts a new pass; the engine reloads the demo for that pass via
 //! the existing `playdemo` schedule. Non-overlapping clips keep their request order and one pass.
 //!
-//! Appended camera inserts/replays/tails stay inside their take for 4C: they still perform a
-//! backward seek within the clip's take (documented limitation, separate-take seam deferred). The
-//! planner only splits on clip windows so each pass starts forward of the previous pass.
+//! Appended camera inserts (including Slice 6 multi-phase inserts)/replays/tails stay inside their
+//! take for 4C: they still perform a backward seek within the clip's take (documented limitation,
+//! separate-take seam deferred). The planner only splits on clip windows so each pass starts forward
+//! of the previous pass; `take_end_tick` already folds every insert window in request order.
 
 use std::collections::HashMap;
 

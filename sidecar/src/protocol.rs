@@ -7,8 +7,17 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const ENGINE_NAME: &str = "fraglight-sidecar";
 pub const ENGINE_VERSION: &str = "0.28.0";
 // Protocol stays v1; `effects.v2` gates the Slice 5 preset effects (`potato`, `motionBlur`,
-// `viewmodelFov`) mapped to per-clip `Clip.fx` overrides.
-pub const FEATURES: [&str; 5] = ["record", "autoStart", "pov-target", "assets", "effects.v2"];
+// `viewmodelFov`) mapped to per-clip `Clip.fx` overrides. Slice 6 appends `camera.v2` (per-insert
+// `speed` + bounded multi-phase `camera.phases`) and `hud.none` (`hud:"none"` clean plate).
+pub const FEATURES: [&str; 7] = [
+    "record",
+    "autoStart",
+    "pov-target",
+    "assets",
+    "effects.v2",
+    "camera.v2",
+    "hud.none",
+];
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Request {
@@ -148,7 +157,15 @@ mod tests {
         assert_eq!(v["version"], "0.28.0");
         assert_eq!(
             v["features"],
-            json!(["record", "autoStart", "pov-target", "assets", "effects.v2"])
+            json!([
+                "record",
+                "autoStart",
+                "pov-target",
+                "assets",
+                "effects.v2",
+                "camera.v2",
+                "hud.none"
+            ])
         );
     }
 

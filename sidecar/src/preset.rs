@@ -25,7 +25,7 @@ pub struct PresetEffects {
     pub viewmodel_fov: Option<u32>,
 }
 
-pub const HUD_MODES: [&str; 4] = ["full", "killfeed", "match", "game"];
+pub const HUD_MODES: [&str; 5] = ["full", "killfeed", "match", "game", "none"];
 pub const FLASH_COLORS: [&str; 3] = ["pink", "white", "gold"];
 pub const VOICE_MODES: [&str; 4] = ["none", "all", "team", "enemy"];
 pub const MOTION_BLUR_MODES: [&str; 3] = ["off", "smooth", "cinematic"];
@@ -245,6 +245,27 @@ mod tests {
                 ..PresetEffects::default()
             }
         );
+    }
+
+    #[test]
+    fn hud_none_is_whitelisted_alongside_existing_modes() {
+        assert_eq!(
+            parse_effects(Some(&json!({"effects": {"hud": " NONE "}})))
+                .hud
+                .as_deref(),
+            Some("none")
+        );
+        for good in ["full", "killfeed", "match", "game", "none"] {
+            let parsed = parse_effects(Some(&json!({"effects": {"hud": good}})));
+            assert_eq!(parsed.hud.as_deref(), Some(good));
+        }
+        for bad in [json!("clean"), json!("off"), json!(false), json!(null)] {
+            assert_eq!(
+                parse_effects(Some(&json!({"effects": {"hud": &bad}}))).hud,
+                None,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

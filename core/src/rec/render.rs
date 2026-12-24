@@ -77,7 +77,7 @@ pub struct Clip {
     // night look (Night preset): starry sky instead of daylight, night grading, glowing weapon in hand
     #[serde(default)]
     pub night: bool,
-    // clean frame without HUD (edit intro, like TikTok edits)
+    // clean frame without HUD (edit intro, like TikTok edits); sidecar maps preset hud:"none" here too
     #[serde(default)]
     pub clean: bool,
     // the clip's demo when the job has several (an edit): the game moves to the next one itself, no restart
@@ -124,6 +124,9 @@ pub struct Insert {
     pub to: u32,
     // HLAE camera path (crate::cinecam)
     pub xml: String,
+    // playback speed of the inserted camera segment (0.25..=1.0; default 0.4x slow-mo)
+    #[serde(default = "default_insert_speed")]
+    pub speed: f64,
 }
 
 #[derive(Deserialize, Clone)]
@@ -215,7 +218,7 @@ pub struct Job {
     #[serde(default)]
     potato: bool,
     // "full": HUD as in the demo, "killfeed": killfeed only, "match": our own player HUD (hud_N frames),
-    // "game": the real CS2 player HUD (mirv_pov from our HLAE hook, pov.rs)
+    // "game": the real CS2 player HUD (mirv_pov from our HLAE hook, pov.rs), "none": clean plate (cl_drawhud 0)
     #[serde(default)]
     hud: String,
     // Pixel world: which parts of it are on (pixel.rs)
@@ -304,6 +307,7 @@ fn clip_flash_color<'a>(j: &'a Job, c: &'a Clip) -> &'a str {
 fn clip_hs_zoom(j: &Job, c: &Clip) -> bool { c.fx.hs_zoom.unwrap_or(j.hs_zoom) }
 fn clip_edit_fx(j: &Job, c: &Clip) -> bool { c.fx.edit_fx.unwrap_or(j.edit_fx) }
 fn clip_fov(j: &Job, c: &Clip) -> u32 { c.fx.fov.unwrap_or(j.fov) }
+fn clip_clean(j: &Job, c: &Clip) -> bool { c.clean || clip_hud(j, c) == "none" }
 fn clip_potato(j: &Job, c: &Clip) -> bool { c.fx.potato.unwrap_or(j.potato) }
 fn clip_blur(j: &Job, c: &Clip) -> bool { c.fx.blur.unwrap_or(j.blur) }
 fn clip_blur_samples(j: &Job, c: &Clip) -> u32 { c.fx.blur_samples.unwrap_or(j.blur_samples) }
@@ -324,10 +328,13 @@ fn job_has_non_potato_clip(j: &Job) -> bool {
 
 // How many times more often we record than the final video: blur gets the chosen subframe count
 // (within MAX_REC_FPS), slow-mo and choruses get at least 3 so the slowdown uses real frames, the small
-// speed changes for a track get 2
+// speed changes for a track get 2; per-insert speed gets ceil(1/speed) frames per output frame
 fn rec_mult(j: &Job) -> u32 {
-    // inserts play at INSERT_SPEED (0.4x), so they need at least 3 recorded frames per output frame too
-    let clip_need = j.clips.iter().any(|c| clip_slowmo(j, c) || clip_edit_fx(j, c) || !c.drops.is_empty() || !c.inserts.is_empty());
+    let insert_need = j.clips.iter()
+        .flat_map(|c| c.inserts.iter())
+        .map(|i| insert_frames_mult(insert_speed(i)))
+        .max().unwrap_or(1);
+    let clip_need = j.clips.iter().any(|c| clip_slowmo(j, c) || clip_edit_fx(j, c) || !c.drops.is_empty());
     let need = if j.slowmo || j.edit_fx || clip_need { 3 } else if j.track.is_some() { 2 } else { 1 };
     // blur is per clip: the job records enough subframes for the largest blurSamples any clip asks
     // for (capped at MAX_REC_FPS); mixed off/smooth/cinematic jobs use that single capture rate.
@@ -339,7 +346,7 @@ fn rec_mult(j: &Job) -> u32 {
             .map(|c| clip_blur_samples(j, c).clamp(3, cap))
             .max().unwrap_or(1)
     };
-    need.max(blur)
+    need.max(insert_need).max(blur)
 }
 
 // Blur: a sliding blend of recorded subframes, before fps= sampling. The window is all mult subframes
@@ -1050,8 +1057,21 @@ fn out_time(segs: &[(f64, Option<f64>, f64)], t: f64) -> f64 {
 // were (a body could fill the frame), the lead is recorded and cut off
 const INSERT_LEAD: u32 = 64;
 
-// slow-mo speed of an insert: the recording has at least 3 frames per output frame, so 0.4 still uses real frames
+// default slow-mo speed of an insert: the recording has at least 3 frames per output frame, so 0.4
+// still uses real frames. Presets may override it per insert within INSERT_SPEED_MIN..=INSERT_SPEED_MAX.
 const INSERT_SPEED: f64 = 0.4;
+const INSERT_SPEED_MIN: f64 = 0.25;
+const INSERT_SPEED_MAX: f64 = 1.0;
+fn default_insert_speed() -> f64 { INSERT_SPEED }
+// Bounded/validated insert playback speed (matches the sidecar camera speed contract).
+fn insert_speed(ins: &Insert) -> f64 {
+    if !ins.speed.is_finite() { return INSERT_SPEED; }
+    ins.speed.clamp(INSERT_SPEED_MIN, INSERT_SPEED_MAX)
+}
+// Recorded frames per output frame needed for an insert speed (0.4x => 3, 0.25x => 4, 1.0x => 1).
+fn insert_frames_mult(speed: f64) -> u32 {
+    ((1.0 / speed.max(INSERT_SPEED_MIN)) - 1e-9).ceil().max(1.0) as u32
+}
 
 // Output timeline of a clip: (recording start, end, speed) in output order. Slow-mo segments of the clip;
 // with inserts the clip is cut a moment after the kill, the insert (from the end of the recording) plays
@@ -1071,34 +1091,48 @@ fn own_segs(j: &Job, cl: &Clip) -> Vec<(f64, Option<f64>, f64)> {
     };
     if cl.inserts.is_empty() { return segs; }
     let clip_len = cl.end.saturating_sub(cl.start) as f64 / TICKRATE;
-    let mut src = insert_base(cl);
-    if let Some(l) = segs.last_mut() { if l.1.is_none() { l.1 = Some(src); } }
+    let base = insert_base(cl);
+    if let Some(l) = segs.last_mut() { if l.1.is_none() { l.1 = Some(base); } }
+    // Inserts are recorded sequentially after the clip (kill order, matching build_cfg/post_filter);
+    // each gets a recording source window plus the clip-time cut/resume splice window.
     let mut list: Vec<&Insert> = cl.inserts.iter().collect();
     list.sort_by_key(|x| x.kill);
+    let mut inserts: Vec<(f64, f64, (f64, Option<f64>, f64))> = Vec::with_capacity(list.len());
+    let mut src = base;
     for ins in list {
         let lead = ins.from.min(INSERT_LEAD) as f64 / TICKRATE;
         let n = ins.to.saturating_sub(ins.from) as f64 / TICKRATE + lead;
-        let seg = (src + lead, Some(src + n), INSERT_SPEED);
+        let seg = (src + lead, Some(src + n), insert_speed(ins));
         src += n;
         let cut = ((ins.kill as f64 - cl.start as f64) / TICKRATE + 0.06).clamp(0.0, clip_len);
         let resume = ((ins.to as f64 - cl.start as f64) / TICKRATE).clamp(cut, clip_len);
-        let mut out = Vec::new();
-        let mut placed = false;
-        for &(a, b, s) in &segs {
-            let e = b.unwrap_or(f64::INFINITY);
-            if e <= cut || a >= resume {
-                if a >= resume && !placed { out.push(seg); placed = true; }
-                out.push((a, b, s));
-                continue;
-            }
-            if a < cut { out.push((a, Some(cut), s)); }
-            if !placed { out.push(seg); placed = true; }
-            if e > resume { out.push((resume, b, s)); }
-        }
-        if !placed { out.push(seg); }
-        segs = out;
+        inserts.push((cut, resume, seg));
     }
-    segs
+    // Cut every main segment at all splice boundaries and drop the clip ranges replaced by inserts
+    // (pieces keep their original clip-time coordinates, so out_time and slow-mo mapping still work).
+    let mut boundaries: Vec<f64> = Vec::with_capacity(inserts.len() * 2);
+    for &(cut, resume, _) in &inserts { boundaries.push(cut); boundaries.push(resume); }
+    let mut pieces: Vec<(f64, Option<f64>, f64)> = Vec::new();
+    for &(a, b, s) in &segs {
+        let e = b.unwrap_or(f64::INFINITY);
+        let mut pts = vec![a];
+        for &x in &boundaries { if x > a && x < e { pts.push(x); } }
+        pts.push(e);
+        pts.sort_by(f64::total_cmp);
+        pts.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
+        for w in pts.windows(2) {
+            let (pa, pb) = (w[0], w[1]);
+            let inside = inserts.iter().any(|&(cut, resume, _)| pa + 1e-9 >= cut && pb <= resume + 1e-9);
+            if !inside { pieces.push((pa, Some(pb), s)); }
+        }
+    }
+    // Weave main pieces and insert segments in clip-time order; inserts sort before a main piece at
+    // the same boundary (cut == resume), and insert markers for distinct kills stay in kill order.
+    let mut tokens: Vec<(f64, u8, usize, (f64, Option<f64>, f64))> = Vec::new();
+    for (idx, piece) in pieces.into_iter().enumerate() { tokens.push((piece.0, 1, idx, piece)); }
+    for (idx, &(cut, _, seg)) in inserts.iter().enumerate() { tokens.push((cut, 0, idx, seg)); }
+    tokens.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+    tokens.into_iter().map(|t| t.3).collect()
 }
 
 // where the inserts start in the recording: after the clip, its replays and the spawn reaction
@@ -1642,7 +1676,8 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         if any_xray_override { sky_on += &format!("spec_show_xray {}\n", clip_xray_on as u8); }
         // HUD set explicitly at every clip start: CS2 remembers these settings between launches, and after
         // a clean intro (or a previous render in another mode) some demos lost their HUD
-        sky_on += &format!("cl_drawhud {}\ncl_draw_only_deathnotices {}\n", (!cl.clean) as u8, (clip_hud_mode == "killfeed" || clip_hud_mode == "match") as u8);
+        let clean_clip = clip_clean(j, cl);
+        sky_on += &format!("cl_drawhud {}\ncl_draw_only_deathnotices {}\n", (!clean_clip) as u8, (clip_hud_mode == "killfeed" || clip_hud_mode == "match") as u8);
         // per-clip "as in game" HUD toggle when presets mix HUD modes inside one job
         if any_game_hud {
             if clip_hud_mode == "game" { sky_on += "mirv_pov_parts 16383\nmirv_pov false\nmirv_pov true\n"; }
@@ -1654,7 +1689,7 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
             None => voice.clone(),
         };
         if cl.voice.is_some() { sky_on += &voice; }
-        if j.pixel.hud && !cl.clean {
+        if j.pixel.hud && !clean_clip {
             sky_on += crate::rec::pixel::HUD_CMDS;
             // demoui steps through three states and may come before the game has set the first one,
             // so the pixel HUD itself keeps the demo panel away while this is 0
@@ -1760,8 +1795,11 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
             files.push((format!("cf_{i}_tail"), tc));
         }
         // inserts: seek to just before the kill with the camera path on (HUD, hand weapon and voices off),
-        // record until the end of the window, then the next insert or the clip end
-        for (r, ins) in cl.inserts.iter().enumerate() {
+        // record until the end of the window, then the next insert or the clip end. Inserts are recorded
+        // and spliced in kill order (matching own_segs/post_filter), so sort them deterministically here.
+        let mut inserts: Vec<&Insert> = cl.inserts.iter().collect();
+        inserts.sort_by_key(|x| x.kill);
+        for (r, ins) in inserts.iter().enumerate() {
             let path = cfg_dir.join(format!("cf_{i}_ins{r}.xml"));
             files.push((format!("cf_{i}_ins{r}.xml"), ins.xml.clone()));
             files.push((format!("cf_{i}_ins{r}"), format!(
@@ -1769,14 +1807,15 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
                  mirv_campath clear\nmirv_campath load \"{}\"\nmirv_campath enabled 1\nmirv_cmd addAtTick {} \"exec cf_{i}_ins{r}_x\"\ndemo_gototick {}\n",
                 path.to_string_lossy().replace('\\', "/"), ins.to, ins.from.saturating_sub(INSERT_LEAD)
             )));
-            let next = if r + 1 < cl.inserts.len() {
+            let next = if r + 1 < inserts.len() {
                 format!("exec cf_{i}_ins{}\n", r + 1)
             } else {
                 format!("{voice}spec_show_xray {}\nexec cf_{i}_e\n", clip_xray(j, cl) as u8)
             };
             // mirv_fov differs per campath point during the insert; restore the clip/job baseline
-            // (same value the clip start uses) before the next clip or clip end.
-            files.push((format!("cf_{i}_ins{r}_x"), format!("mirv_campath enabled 0\nmirv_campath clear\nr_drawviewmodel 1\ncl_drawhud 1\nmirv_fov {}\n{next}", clip_fov(j, cl))));
+            // (same value the clip start uses) before the next clip or clip end. HUD comes back only
+            // for clips that were not recorded as clean plates (hud:"none"/Clip.clean).
+            files.push((format!("cf_{i}_ins{r}_x"), format!("mirv_campath enabled 0\nmirv_campath clear\nr_drawviewmodel 1\ncl_drawhud {}\nmirv_fov {}\n{next}", (!clip_clean(j, cl)) as u8, clip_fov(j, cl))));
         }
         if let Some(cn) = &cl.cine {
             // fly-around: HLAE camera path; HUD and the weapon in hand are hidden meanwhile
@@ -2893,7 +2932,7 @@ mod replay_voice_tests {
         j.edit_fx = true;
         let mut c = j.clips[0].clone();
         // kill at 1936 (14.625 s), window 1914..1987; one replay of 125 ticks before it in the recording
-        c.inserts = vec![Insert { kill: 1936, from: 1914, to: 1987, xml: String::new() }];
+        c.inserts = vec![Insert { kill: 1936, from: 1914, to: 1987, xml: String::new(), speed: INSERT_SPEED }];
         j.clips[0] = c.clone();
         let segs = clip_segs(&j, &c);
         let base = 1000.0 / 64.0 + 125.0 / 64.0;
@@ -2933,6 +2972,7 @@ mod replay_voice_tests {
             from: 1936,
             to: 2000,
             xml: "<?xml version=\"1.0\"?>\n<campath><points/></campath>\n".into(),
+            speed: INSERT_SPEED,
         }];
         assert_eq!(rec_mult(&j), 3);
 
@@ -2977,6 +3017,7 @@ mod replay_voice_tests {
             from: 1936,
             to: 2000,
             xml: String::new(),
+            speed: INSERT_SPEED,
         }];
         let (_, _, files) = build_cfg(&plain, 60, Path::new("w"), Path::new("cfg"));
         assert!(file(&files, "cf_0_ins0_x").contains("mirv_fov 90\n"));
@@ -2993,12 +3034,14 @@ mod replay_voice_tests {
             from: 1500,
             to: 1564,
             xml: "<campath/>".into(),
+            speed: INSERT_SPEED,
         }];
         j.clips[1].inserts = vec![Insert {
             kill: 3500,
             from: 3500,
             to: 3564,
             xml: "<campath/>".into(),
+            speed: INSERT_SPEED,
         }];
         let (_, run, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
         // both clips schedule their insert at clip end, and clips leave their own timeline
@@ -3129,7 +3172,7 @@ mod replay_voice_tests {
             for c in &mut j.clips {
                 c.kill_ticks = vec![c.start + 200, c.start + 520, c.end - 64];
                 if group { c.group = Some(1); }
-                if insert { c.inserts = vec![Insert { kill: c.end - 64, from: c.end - 86, to: c.end - 13, xml: String::new() }]; }
+                if insert { c.inserts = vec![Insert { kill: c.end - 64, from: c.end - 86, to: c.end - 13, xml: String::new(), speed: INSERT_SPEED }]; }
             }
             let before = videos(&j);
             let mut i = 0;
@@ -3303,7 +3346,7 @@ mod sidecar_tests {
             victims: vec![],
         });
         j.clips[0].tail = Some(Tail { from: 2500, to: 2756, xml: None });
-        j.clips[0].inserts = vec![Insert { kill: 1500, from: 1436, to: 1564, xml: String::new() }];
+        j.clips[0].inserts = vec![Insert { kill: 1500, from: 1436, to: 1564, xml: String::new(), speed: INSERT_SPEED }];
         let (_, run, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
         assert_eq!(
             file(&files, "cf_0_pre"),
@@ -3482,6 +3525,7 @@ mod sidecar_tests {
             from: 1500,
             to: 1564,
             xml: "<campath/>".into(),
+            speed: INSERT_SPEED,
         }];
         let (_, _, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
         // insert ends the clip through cf_0_e, which reloads the demo for pass 1
@@ -3931,6 +3975,160 @@ mod clip_fx_tests {
         assert_eq!(rec_mult(&j4), 8);
         let g4 = post_filter(&j4, &j4.clips[0], true, false, None, false);
         assert!(g4.starts_with("[0:v]tmix=frames=4:"), "{g4}");
+    }
+
+    #[test]
+    fn per_insert_speed_drives_rec_mult_timeline_and_audio() {
+        // default 0.4x parity
+        let mut c = clip_json(1000, 2000);
+        c["inserts"] = json!([{
+            "kill": 1500, "from": 1500, "to": 1564, "xml": "<campath/>"
+        }]);
+        let j: Job = serde_json::from_value(base_job(vec![c])).unwrap();
+        let ins = &j.clips[0].inserts[0];
+        assert_eq!(ins.speed, INSERT_SPEED);
+        assert_eq!(rec_mult(&j), 3);
+        let segs = clip_segs(&j, &j.clips[0]);
+        assert_eq!(segs.iter().filter(|s| (s.2 - INSERT_SPEED).abs() < 1e-9).count(), 1);
+        let g = post_filter(&j, &j.clips[0], true, false, None, false);
+        assert!(g.contains("setpts=(PTS-STARTPTS)/0.4"), "{g}");
+        assert!(g.contains("asetrate=19200"), "{g}");
+
+        // faster insert speed: 0.8x needs 2 recorded frames per output frame and shortens the insert
+        let mut c = clip_json(1000, 2000);
+        c["inserts"] = json!([{
+            "kill": 1500, "from": 1500, "to": 1564, "xml": "<campath/>", "speed": 0.8
+        }]);
+        let j8: Job = serde_json::from_value(base_job(vec![c])).unwrap();
+        assert_eq!(rec_mult(&j8), 2);
+        let segs8 = clip_segs(&j8, &j8.clips[0]);
+        let ins8 = segs8.iter().find(|s| (s.2 - 0.8).abs() < 1e-9).unwrap();
+        assert!((ins8.1.unwrap() - ins8.0 - 1.0).abs() < 1e-9, "{segs8:?}");
+        let dur8 = out_duration(&j8, &j8.clips[0]);
+        assert!((dur8 - segs8.iter().map(|&(a, b, s)| (b.unwrap() - a) / s).sum::<f64>()).abs() < 1e-9);
+        let g8 = post_filter(&j8, &j8.clips[0], true, false, None, false);
+        assert!(g8.contains("setpts=(PTS-STARTPTS)/0.8"), "{g8}");
+        assert!(g8.contains("asetrate=38400"), "{g8}");
+
+        // slowest policy bound 0.25x needs 4 recorded frames per output frame
+        let mut c = clip_json(1000, 2000);
+        c["inserts"] = json!([{
+            "kill": 1500, "from": 1500, "to": 1564, "xml": "<campath/>", "speed": 0.25
+        }]);
+        let j25: Job = serde_json::from_value(base_job(vec![c])).unwrap();
+        assert_eq!(rec_mult(&j25), 4);
+        let g25 = post_filter(&j25, &j25.clips[0], true, false, None, false);
+        assert!(g25.contains("asetrate=12000"), "{g25}");
+
+        // realtime 1.0x insert needs no extra recorded frames and no slow-mo stretch
+        let mut c = clip_json(1000, 2000);
+        c["inserts"] = json!([{
+            "kill": 1500, "from": 1500, "to": 1564, "xml": "<campath/>", "speed": 1.0
+        }]);
+        let j1: Job = serde_json::from_value(base_job(vec![c])).unwrap();
+        assert_eq!(rec_mult(&j1), 1);
+        let g1 = post_filter(&j1, &j1.clips[0], true, false, None, false);
+        assert!(g1.contains("asetrate=48000"), "{g1}");
+        assert!(!g1.contains("rubberband") && !g1.contains("atempo"), "{g1}");
+
+        // invalid/non-finite/out-of-range core speeds clamp deterministically
+        let mut probe = Insert { kill: 1, from: 1, to: 2, xml: String::new(), speed: f64::NAN };
+        assert_eq!(insert_speed(&probe), INSERT_SPEED);
+        probe.speed = f64::INFINITY;
+        assert_eq!(insert_speed(&probe), INSERT_SPEED);
+        probe.speed = 0.01;
+        assert_eq!(insert_speed(&probe), 0.25);
+        probe.speed = 9.0;
+        assert_eq!(insert_speed(&probe), 1.0);
+        assert_eq!(insert_frames_mult(0.4), 3);
+        assert_eq!(insert_frames_mult(0.25), 4);
+        assert_eq!(insert_frames_mult(0.5), 2);
+        assert_eq!(insert_frames_mult(1.0), 1);
+    }
+
+    #[test]
+    fn multiple_inserts_are_ordered_and_spliced_with_own_speeds() {
+        let mut c = clip_json(1000, 2000);
+        // deliberately reverse kill order: core must record/splice in deterministic kill order
+        c["inserts"] = json!([
+            { "kill": 1600, "from": 1600, "to": 1664, "xml": "<second/>", "speed": 0.25 },
+            { "kill": 1200, "from": 1200, "to": 1264, "xml": "<first/>", "speed": 0.5 }
+        ]);
+        let j: Job = serde_json::from_value(base_job(vec![c])).unwrap();
+        assert_eq!(rec_mult(&j), 4); // max(ceil(1/0.5)=2, ceil(1/0.25)=4)
+        let clip = &j.clips[0];
+        let segs = clip_segs(&j, clip);
+        assert_eq!(segs.iter().filter(|s| (s.2 - 0.5).abs() < 1e-9).count(), 1);
+        assert_eq!(segs.iter().filter(|s| (s.2 - 0.25).abs() < 1e-9).count(), 1);
+        assert_eq!(insert_windows(&segs, clip).len(), 2);
+        let dur = out_duration(&j, clip);
+        assert!((dur - segs.iter().map(|&(a, b, s)| (b.unwrap() - a) / s).sum::<f64>()).abs() < 1e-9);
+
+        let g = post_filter(&j, clip, true, false, None, false);
+        assert_eq!(g.matches("asetrate=").count(), 2, "{g}");
+        assert!(g.contains("asetrate=24000") && g.contains("asetrate=12000"), "{g}");
+        assert_eq!(g.matches("anoisesrc=").count(), 4, "{g}"); // 2 windows * (in+out)
+
+        let (_, _, files) = build_cfg(&j, 240, Path::new("w"), Path::new("cfg"));
+        assert_eq!(file(&files, "cf_0_ins0.xml"), "<first/>");
+        assert_eq!(file(&files, "cf_0_ins1.xml"), "<second/>");
+        let ins0 = file(&files, "cf_0_ins0");
+        assert!(ins0.contains("mirv_cmd addAtTick 1264 \"exec cf_0_ins0_x\"\ndemo_gototick 1136\n"), "{ins0}");
+        let ins0x = file(&files, "cf_0_ins0_x");
+        assert!(ins0x.contains("cl_drawhud 1\nmirv_fov 90\n"), "{ins0x}");
+        assert!(ins0x.ends_with("exec cf_0_ins1\n"), "{ins0x}");
+        let ins1 = file(&files, "cf_0_ins1");
+        assert!(ins1.contains("mirv_cmd addAtTick 1664 \"exec cf_0_ins1_x\"\ndemo_gototick 1536\n"), "{ins1}");
+        assert!(file(&files, "cf_0_ins1_x").ends_with("exec cf_0_e\n"));
+    }
+
+    #[test]
+    fn clean_hud_none_hides_and_restores_hud_cfg() {
+        let mut c0 = clip_json(1000, 2000);
+        c0["fx"] = json!({ "hud": "none" });
+        c0["inserts"] = json!([{
+            "kill": 1500, "from": 1500, "to": 1564, "xml": "<campath/>"
+        }]);
+        let mut c1 = clip_json(3000, 4000);
+        c1["fx"] = json!({ "hud": "full" });
+        let j: Job = serde_json::from_value(base_job(vec![c0, c1])).unwrap();
+        assert!(clip_clean(&j, &j.clips[0]));
+        assert!(!clip_clean(&j, &j.clips[1]));
+        let (_, _, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+        let s0 = file(&files, "cf_0_s");
+        assert!(s0.contains("cl_drawhud 0\ncl_draw_only_deathnotices 0\n"), "{s0}");
+        let s1 = file(&files, "cf_1_s");
+        assert!(s1.contains("cl_drawhud 1\ncl_draw_only_deathnotices 0\n"), "{s1}");
+        // clean clip's insert restore keeps the HUD hidden; non-clean clips restore it
+        assert!(file(&files, "cf_0_ins0_x").contains("cl_drawhud 0\n"), "{}", file(&files, "cf_0_ins0_x"));
+        let mut c2 = clip_json(5000, 6000);
+        c2["clean"] = json!(true);
+        c2["inserts"] = json!([{
+            "kill": 5500, "from": 5500, "to": 5564, "xml": "<campath/>"
+        }]);
+        let j_clean: Job = serde_json::from_value(base_job(vec![c2])).unwrap();
+        assert!(clip_clean(&j_clean, &j_clean.clips[0]));
+        let (_, _, clean_files) = build_cfg(&j_clean, 60, Path::new("w"), Path::new("cfg"));
+        assert!(file(&clean_files, "cf_0_s").contains("cl_drawhud 0\n"), "{}", file(&clean_files, "cf_0_s"));
+        assert!(file(&clean_files, "cf_0_ins0_x").contains("cl_drawhud 0\n"));
+        // clean post filter has no HUD overlay and stays otherwise identical to a plain clip
+        let plain = clip_json(1000, 2000);
+        let j_plain: Job = serde_json::from_value(base_job(vec![plain])).unwrap();
+        let plain_g = post_filter(&j_plain, &j_plain.clips[0], true, false, None, false);
+        let mut clean_only = clip_json(1000, 2000);
+        clean_only["fx"] = json!({ "hud": "none" });
+        let j_clean_only: Job = serde_json::from_value(base_job(vec![clean_only])).unwrap();
+        assert_eq!(post_filter(&j_clean_only, &j_clean_only.clips[0], true, false, None, false), plain_g);
+        // job-wide hud:"none" also resolves as clean without a per-clip fx override
+        let mut raw = base_job(vec![clip_json(1000, 2000)]);
+        raw["hud"] = json!("none");
+        let j_job: Job = serde_json::from_value(raw).unwrap();
+        assert!(clip_clean(&j_job, &j_job.clips[0]));
+        let (_, _, job_files) = build_cfg(&j_job, 60, Path::new("w"), Path::new("cfg"));
+        assert!(file(&job_files, "cf_0_s").contains("cl_drawhud 0\n"));
+        // default/absent clean/hud keeps byte parity (cl_drawhud 1)
+        let (_, _, plain_files) = build_cfg(&j_plain, 60, Path::new("w"), Path::new("cfg"));
+        assert!(file(&plain_files, "cf_0_s").contains("cl_drawhud 1\n"));
     }
 
     #[test]

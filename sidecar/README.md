@@ -211,9 +211,12 @@ Update behavior (`assets.update`):
 ## Protocol v1
 
 Protocol version stays `1`. `hello.features` lists, in order,
-`["record","autoStart","pov-target","assets","effects.v2"]`; `effects.v2` gates the extended
-per-clip effects contract (`potato`, `motionBlur`, `viewmodelFov` in `preset.effects` mapped to
-`Clip.fx`), so clients can reject presets that need these fields against an older sidecar.
+`["record","autoStart","pov-target","assets","effects.v2","camera.v2","hud.none"]`;
+`effects.v2` gates the Slice 5 per-clip effects contract (`potato`, `motionBlur`, `viewmodelFov`
+in `preset.effects` mapped to `Clip.fx`), `camera.v2` gates per-insert camera `speed` playback and
+bounded multi-phase `camera.phases`, and `hud.none` gates the `hud:"none"` clean-plate mode, so
+clients can reject presets that need these fields against an older sidecar. Existing feature tags
+and their order are unchanged; new tags are appended.
 
 Transport: newline-delimited UTF-8 JSON objects. Requests come from stdin; responses and async
 events go to stdout. **Stdout is protocol-only**; logs/diagnostics go to stderr. Unknown methods
@@ -234,7 +237,7 @@ Requests:
 Responses:
 
 ```json
-{"id":1,"ok":true,"result":{"protocol":1,"engine":"fraglight-sidecar","version":"0.28.0","features":["record","autoStart","pov-target","assets","effects.v2"]}}
+{"id":1,"ok":true,"result":{"protocol":1,"engine":"fraglight-sidecar","version":"0.28.0","features":["record","autoStart","pov-target","assets","effects.v2","camera.v2","hud.none"]}}
 {"id":2,"ok":true,"result":{"runId":"r1"}}
 {"id":2,"ok":false,"error":{"code":"invalid_request","message":"..."}}
 ```
@@ -342,7 +345,7 @@ metadata, so clips with different presets can live in one job with deterministic
 | `slowmo` | `clip.fx.slowmo`; records with `rec_mult` 3x frames and post slow-mo around `killTicks` in ffmpeg (final fps stays `hlae.fps`). |
 | `damage` | `clip.fx.damage`; drawtext damage numbers from `clip.hits` (optional request `hits[]`). |
 | `xray` | `clip.fx.xray`; `spec_show_xray` set at clip start / restored after inserts. |
-| `hud` (`full|killfeed|match|game`) | `clip.fx.hud`; `cl_draw_only_deathnotices` per clip, `match` overlay frames, `game` toggles the patched `mirv_pov` hook per clip. |
+| `hud` (`full|killfeed|match|game|none`) | `clip.fx.hud`; `cl_draw_only_deathnotices` per clip, `match` overlay frames, `game` toggles the patched `mirv_pov` hook per clip. `none` is the clean plate: maps `hud:"none"` to `Clip.clean`/`cl_drawhud 0`, skips HUD frames, and keeps the clean state across camera-insert restore cfgs; `keys` still works with the helper when requested. Core also treats a job-wide `hud:"none"` (or `options.hud:"none"`) as clean even without a per-clip `fx.hud` override. |
 | `keys` | `clip.fx.keys`; key/speed overlay frames from `scripts/hud.cjs` into `workDir/.clipforge_tmp/<stamp>/hud_<i>`. |
 | `camVictim` | Builds `clip.cine` victim-POV replays from `kills[]` (`victimSlot` preferred, sanitized victim display name fallback); sorted by kill tick. |
 | `replayMark` | `clip.fx.replayMark`; viewfinder/REC/VICTIM POV overlay on replay segment. |
@@ -378,6 +381,12 @@ recording a preset that requests them.
   silently rendering the wrong HUD or loading an unverified DLL. When present and verified,
   `pov::prepare` copies the hook and junctions resources into the local app-data copy as in the
   desktop app.
+- **`hud: "none"` (clean plate)** needs no helper or hook; it maps to `Clip.clean`/`cl_drawhud 0`
+  and skips HUD frames. Combined with `keys: true` it still needs the optional HUD/key helper: if
+  that helper is unavailable/fails, existing fail-soft handling disables `keys` with a warning while
+  the clip stays a clean plate (`hud:"none"` is never rewritten to `full`). It is advertised by the
+  `hud.none` feature tag. `hud:"game"` hook fallback still degrades `game` to `full`, and `match`
+  still degrades to `full` on helper failure; these existing paths are unchanged.
 - **`camVictim`** emits replay metadata only from the request `kills[]`: `victimSlot` (1..=64) is
   preferred; if absent, the sanitized `victim` display name is used as a fallback (warned, because
   display-name targeting is fragile). If no kill has either, the replay is skipped with a warning.
@@ -417,7 +426,8 @@ metadata, no warning.
 | `panDeg` | clamped `30..180` | `90` |
 | `fovStart` / `fovEnd` | clamped `40..110` | `90` / `70` |
 | `easing` | `linear`, `ease-in`, `ease-out`, `ease-in-out` | `ease-out` |
-| `speed` | clamped `0.25..1` | `0.4` |
+| `speed` | clamped `0.25..1` (honored per insert in core playback) | `0.4` |
+| `phases` | optional array of `1..=3` bounded camera bags (same fields/defaults/bounds above); capped at 3, invalid entries skipped with warnings | absent (legacy single phase) |
 | `pushIn` | clamped `0.7..1` | `0.88` |
 
 Enums are trimmed/lowercased; invalid enum values fall back to defaults (mode falls back to POV-only);
@@ -425,6 +435,30 @@ invalid number types fall back to defaults and numeric values are clamped. `post
 an accepted mode in this pass (post-zoom implementation is deferred): like any unknown mode it is
 dropped and the clip records POV-only with no camera metadata and no warning; it is not advertised
 in the accepted mode list.
+
+### Multi-phase camera contract (`camera.phases`, Slice 6)
+
+`clip.preset.camera` keeps the legacy single-phase bag exactly as before; absent `phases` produces
+byte-identical job JSON/XML/metadata. When `phases` is present it must be a non-empty array of
+`1..=3` phase objects, each parsed with the same bounded camera whitelist/defaults/bounds above
+(each phase has its own `mode`, `anchor`, `target`, `startDelaySec`, `durationSec`, `speed`, etc.;
+there is no inheritance from the top-level camera bag). Rules:
+
+- Entries beyond 3 are ignored with `camera supports at most 3 phases...`; non-object entries and
+  entries with missing/unknown `mode` are skipped with per-phase warnings; extra phases are bounded
+  deterministically. If no entry is valid and the top-level camera bag itself has a valid `mode`,
+  the planner falls back to that single bag with a warning; otherwise the camera resolves to
+  POV-only.
+- Each phase is planned independently against the same `cameraAnchors` (anchor resolution, window
+  clamp, coverage and `gameTimeOffset` checks as single phase). A failed phase keeps its own
+  `used:false/fallback:true/take:"pov"` metadata and phase-prefixed warning; other phases continue.
+- Windows that overlap an earlier accepted phase window are skipped with a warning (phase order is
+  priority); accepted inserts are emitted in deterministic `(kill, from, to)` order, each with its
+  own generated XML and `speed`.
+- Result `camera` metadata for explicit phases adds a `phases` array (per-phase metadata in request
+  phase order) and keeps the legacy fields on the top level as a summary of the first accepted phase
+  (or first fallback when none is usable); `planHash` is a deterministic combined hash over phase
+  hashes/warnings. Single-phase metadata omits `phases` entirely.
 
 ### `clip.cameraAnchors` request schema
 
@@ -477,8 +511,8 @@ short windows warn and fall back to POV-only; they never fail the run.
 
 ### Planning, XML and insert mapping
 
-`plan_clip_camera` is deterministic (no randomness/network) and returns one camera phase per clip in
-v1:
+`plan_clip_camera` (legacy single phase) and `plan_clip_camera_batch` (legacy single or bounded
+`camera.phases`) are deterministic (no randomness/network):
 
 - Anchor resolution: `last-kill`/`victim-death` use `anchor.killTick` (fallback: clip `killTicks` max);
   `target-death` uses the victim/killer/POV kill tick or, when `killTick` is absent, the target
@@ -502,17 +536,23 @@ v1:
   `fovStart → fovEnd` through the chosen easing; orbit/pan/zoom/static/chase use `distance`, `height`,
   `pushIn`, `yawOffsetDeg`/`orbitDeg`/`panDeg`. `rx` is 0 and `ry`/`rz` are pitch/yaw aiming at the
   focus point using FragLight's existing campath angle convention.
-- Insert mapping: a successful in-engine phase adds exactly one entry to `clip.inserts`:
-  `{ "kill": anchorTick, "from": window.startTick, "to": window.endTick, "xml": "<generated XML>" }`.
-  Core `render.rs` keeps the existing post-kill insert splice/seek logic and writes the XML to
+- Insert mapping: each successful in-engine phase adds one entry to `clip.inserts`:
+  `{ "kill": anchorTick, "from": window.startTick, "to": window.endTick, "xml": "<generated XML>" }`
+  plus optional `"speed"` only when the clamped camera `speed` differs from the `0.4` default
+  (default/absent keeps the previous insert object shape; core `Insert.speed` defaults to `0.4`).
+  Core `render.rs` keeps the existing post-kill insert splice/seek logic, sorts multiple inserts
+  deterministically by kill for cfg recording and post splicing, and writes each XML to
   `cf_<i>_ins<r>.xml` in the CS2 cfg dir (no sidecar temp camera files or cleanup needed). Existing
   `pov-only`/effects-only jobs keep the exact same job JSON and cfg (no `inserts` key, no camera files).
-- Core fixes in 4B: `rec_mult` now includes clips with `inserts` (camera/inserts play at the existing
-  `INSERT_SPEED` 0.4x, so at least 3 frames per output frame are recorded); after each insert,
-  `cf_<i>_ins<r>_x` restores `mirv_fov` to the clip/job baseline (`clip_fov`) alongside the existing
+- Core fixes: `rec_mult` accounts for each insert's effective speed (`ceil(1/speed)` recorded frames
+  per output frame; `0.25x` => 4, `0.4x` => 3, `0.5x` => 2, `1.0x` => 1, combined with slow-mo,
+  edit/insert needs, blur and `MAX_REC_FPS`); `own_segs`/`post_filter`/audio/concat/whoosh/duration
+  math all use the per-insert speed and splice multiple inserts in kill order; after each insert,
+  `cf_<i>_ins<r>_x` restores `mirv_fov` to the clip/job baseline (`clip_fov`) and `cl_drawhud` to
+  the clip's clean state (`0` for `hud:"none"`/`Clip.clean`, otherwise `1`) alongside the existing
   viewmodel/HUD/xray/voice/spec-lock restores. Camera `speed` is parsed/clamped and reported in
-  metadata/`planHash`; the 4B core insert playback still uses its existing fixed 0.4x slow-mo
-  (per-insert speed is deferred until the `Insert` contract grows a timing field).
+  metadata/`planHash` and now honored in core playback (`Insert.speed`, clamped `0.25..=1.0` with
+  non-finite/out-of-range values falling back/clamping deterministically).
 
 ### Result metadata and warnings
 
@@ -536,7 +576,11 @@ Fallbacks keep `used: false`, `fallback: true`, `take: "pov"`, no insert, and su
 both in `camera.warnings` and through the existing `record.warning` event + terminal
 `record.done.params.warnings` list (still exactly one terminal event). Warnings are intentionally
 emitted live and repeated in `record.done.warnings` for clients that only inspect the terminal
-result; clients such as DemoLab dedupe repeated warning lines.
+result; clients such as DemoLab dedupe repeated warning lines. Explicit phases keep the same shape
+plus `"phases": [ <per-phase metadata>, ... ]` (each phase metadata has the same fields and its own
+`used`/`fallback`/`take`/`planHash`/`warnings`); for example a two-phase request returns
+`camera.phases.length === 2` and up to two `clip.inserts` entries. `camera.mode` etc. on the top
+level summarize the first accepted phase (or first fallback phase).
 
 ## Forward-only pass planner (Slice 4C)
 
@@ -572,11 +616,15 @@ resolved demo play paths, tick windows and appended window metadata.
   existing backward `demo_gototick` seek (`from - 64`); the 4C pass planner splits only overlapping
   clip windows into forward pass reloads. A separate-take fallback for insert/replay/tail windows
   that move backward inside a take is deferred to 4D validation on the pinned HLAE/CS2 build.
-- No collision/occlusion filtering from `geometryPath` in 4B; no multi-phase camera timelines, live
-  bone attach, ragdoll follow, DOF or camera shake. One camera phase per clip.
-- Windows/HLAE runtime behavior of `mirv_campath` timing/FOV, pass reload `playdemo` on the same
-  demo, and insert seeks still needs the Slice 4D validation checklist on pinned HLAE `v2.193.2` +
-  current CS2 build.
+- No collision/occlusion filtering from `geometryPath`; no live bone attach, ragdoll follow, DOF or
+  camera shake. Camera timelines are bounded to `1..=3` declarative phases via `camera.phases`
+  (Slice 6); overlapping phase windows are skipped with a warning.
+- Multiple appends (phases/inserts, replays, tail) remain in-take with backward `demo_gototick` seeks;
+  `core/build_cfg` sorts inserts by kill and records them sequentially after the clip, while
+  `own_segs`/`post_filter` splice them in the same kill order. Windows/HLAE runtime behavior of
+  multiple inserts/in-take backward seeks, `mirv_campath` timing/FOV, per-insert speed, and pass
+  reload `playdemo` on the same demo still needs the Slice 4D validation checklist on pinned HLAE
+  `v2.193.2` + current CS2 build.
 
 ## Tests
 
@@ -601,13 +649,18 @@ naming in core. Slice 5 adds pure parser tests for `potato`/`motionBlur`/`viewmo
 whitelisting, enum casing and rounding/clamping, request mapping tests for per-clip `fx` and
 absent-field parity, protocol `effects.v2` feature expectation, and core cfg/ffmpeg tests for
 per-clip potato cvars/reset lines, mixed blur capture multiplier/post windows/rebuild caps,
-per-clip `viewmodel_fov` override/restore and default cfg/filter byte parity.
+per-clip `viewmodel_fov` override/restore and default cfg/filter byte parity. Slice 6 adds pure
+tests for `hud:"none"` whitelisting, bounded `camera.phases` parsing/caps/skips/warnings,
+multi-phase deterministic planning/metadata/overlap fallback, request mapping for clean plates,
+insert `speed` omission/clamping and multi-insert/phase output, `camera.v2`/`hud.none` features,
+and core tests for per-insert speed (`rec_mult`/timeline/audio/whoosh/concat), multiple insert
+ordering, clean-HUD cfg/insert restore, and default `0.4`/absent byte parity.
 
 ### Linux / Ubuntu CI coverage
 
 - `cargo fmt -p fraglight-engine -- --check` checks sidecar formatting only.
 - `cargo test -p fraglight-engine --lib` runs the pure sidecar library tests (`protocol`,
-  `preset`, `planner`, `camera`) without compiling `clipforge-core` (33 tests).
+  `preset`, `planner`, `camera`) without compiling `clipforge-core` (38 tests).
 - `node --test scripts/hud.test.cjs` runs stub-parser contract tests for `scripts/hud.cjs`: JSON
   `{hud, keys}` output shape, clip/sample tick grid and freeze-end lookback, reserve accounting,
   top scoreboard time/bomb/round-end/side fields, key mask + `IN_SPEED` shift bit + speed

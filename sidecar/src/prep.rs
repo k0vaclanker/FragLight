@@ -834,6 +834,52 @@ mod tests {
     }
 
     #[test]
+    fn hud_none_clean_plate_needs_no_helper_and_keeps_clean_on_keys_fallback() {
+        let req: RecordingRequest = serde_json::from_value(json!({
+            "runId": "hud-none",
+            "workDir": "/tmp/w",
+            "hlae": { "exe": "h", "dir": "d", "width": 1280, "height": 960, "fps": 60 },
+            "ffmpeg": { "path": "f" },
+            "cs2": { "dir": "c" },
+            "jobs": [{
+                "id": "job-1",
+                "demoPath": "x.dem",
+                "player": { "name": "A", "slot": 1 },
+                "clips": [
+                    { "id": "clip-a", "round": 1, "startTick": 10, "endTick": 20,
+                      "preset": { "effects": { "hud": "none" } } },
+                    { "id": "clip-b", "round": 2, "startTick": 30, "endTick": 40,
+                      "preset": { "effects": { "hud": "none", "keys": true } } }
+                ]
+            }]
+        }))
+        .unwrap();
+        // missing player.steamid forces the helper-failure path for the keys clip only
+        let mut job = json!({
+            "hud": "full", "keys": false,
+            "clips": [
+                { "clean": true, "fx": { "hud": "none" } },
+                { "clean": true, "fx": { "hud": "none", "keys": true } }
+            ]
+        });
+        let mut warnings = Vec::new();
+        prepare_hud_frames(&req, &mut job, &mut warnings);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("HUD/keys helper unavailable or failed")
+                && warnings[0].contains("1 clip(s)"),
+            "{warnings:?}"
+        );
+        // hud:"none" is preserved (never rewritten to full) and the clean flag stays set
+        assert_eq!(job["clips"][0]["fx"]["hud"], "none");
+        assert!(job["clips"][0]["fx"].get("keys").is_none());
+        assert_eq!(job["clips"][0]["clean"], true);
+        assert_eq!(job["clips"][1]["fx"]["hud"], "none");
+        assert_eq!(job["clips"][1]["fx"]["keys"], false);
+        assert_eq!(job["clips"][1]["clean"], true);
+    }
+
+    #[test]
     fn prepared_run_plans_passes_keeps_flat_association_and_cleans_temp_links() {
         let env = Env::new("planner");
         let mut req: RecordingRequest = serde_json::from_value(env.request_json()).unwrap();

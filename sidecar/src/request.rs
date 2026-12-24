@@ -356,7 +356,7 @@ pub fn validate_request(req: &RecordingRequest) -> Result<(), String> {
         return Err("cs2.dir is required".into());
     }
     match req.options.hud.as_str() {
-        "full" | "killfeed" | "game" | "match" => {}
+        "full" | "killfeed" | "game" | "match" | "none" => {}
         other => return Err(format!("unsupported hud option: {other}")),
     }
     if req.options.fov == 0 {
@@ -691,11 +691,12 @@ pub fn build_engine_job(
                 }
             }
 
-            // Slice 4B: optional camera preset planning. Missing/invalid anchors fall back to POV
-            // with a warning; pov-only/effects-only clips keep the exact previous job shape.
+            // Slice 4B/6: optional single or bounded multi-phase camera preset planning. Missing/
+            // invalid anchors fall back to POV with a warning; pov-only/effects-only clips keep the
+            // exact previous job shape. Per-insert speed is omitted when it equals the 0.4x default.
             let mut camera_meta: Option<Value> = None;
             let mut camera_inserts: Vec<Value> = Vec::new();
-            if let Some(camera_spec) = crate::camera::parse_camera(clip.preset.as_ref()) {
+            if let Some(parsed_camera) = crate::camera::parse_camera_phases(clip.preset.as_ref()) {
                 let camera_ctx = crate::camera::CameraCtx {
                     clip_start: clip.start_tick,
                     clip_end: clip.end_tick,
@@ -704,26 +705,34 @@ pub fn build_engine_job(
                     pov_steamid: job.player.steamid.as_deref(),
                     pov_slot: job.player.slot.map(|s| s as u8),
                 };
-                let plan = crate::camera::plan_clip_camera(
-                    &camera_spec,
+                let plan = crate::camera::plan_clip_camera_batch(
+                    &parsed_camera,
                     clip.camera_anchors.as_ref(),
                     &camera_ctx,
                 );
                 for warning in &plan.warnings {
                     warnings.push(format!("{ctx}: {warning}"));
                 }
-                if let Some(insert) = &plan.insert {
-                    camera_inserts.push(json!({
+                for insert in &plan.inserts {
+                    let mut obj = json!({
                         "kill": insert.kill,
                         "from": insert.from,
                         "to": insert.to,
                         "xml": insert.xml.clone(),
-                    }));
+                    });
+                    if (insert.speed - crate::camera::CAMERA_SPEED_DEFAULT).abs() > 1e-9 {
+                        obj["speed"] = json!(insert.speed);
+                    }
+                    camera_inserts.push(obj);
                 }
                 camera_meta = serde_json::to_value(&plan.metadata).ok();
             }
 
             let flat_index = clip_refs.len();
+            // hud:"none" clean plate maps through the existing Clip.clean / cl_drawhud 0 machinery
+            // (per-clip preset override wins over the job-wide options.hud baseline).
+            let clip_hud_none =
+                e.hud.as_deref() == Some("none") || (e.hud.is_none() && req.options.hud == "none");
             let mut clip_json = json!({
                 "accountId": account_id,
                 "name": name.clone(),
@@ -738,7 +747,7 @@ pub fn build_engine_job(
                 "drops": [],
                 "demo": play_path.clone(),
                 "night": false,
-                "clean": false,
+                "clean": clip_hud_none,
             });
             if !fx.is_empty() {
                 clip_json["fx"] = Value::Object(fx);
@@ -1863,6 +1872,258 @@ mod tests {
         let mapped_b = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
         assert_eq!(mapped.job, mapped_b.job);
         assert_eq!(mapped.clips[0].camera, mapped_b.clips[0].camera);
+    }
+
+    #[test]
+    fn hud_none_maps_clean_plate_and_options_baseline() {
+        let mut req = sample_request();
+        req.jobs[0].clips[0].preset = Some(json!({
+            "effects": { "hud": "none", "keys": true }
+        }));
+        req.jobs[0].clips[1].preset = Some(json!({ "effects": { "hud": "full" } }));
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        let clips = mapped.job["clips"].as_array().unwrap();
+        assert_eq!(clips[0]["fx"], json!({ "hud": "none", "keys": true }));
+        assert_eq!(clips[0]["clean"], true);
+        assert_eq!(clips[1]["fx"], json!({ "hud": "full" }));
+        assert_eq!(clips[1]["clean"], false);
+        // job-wide baseline stays "killfeed"; clip-c has no fx override and is not clean
+        assert_eq!(clips[2]["clean"], false);
+        assert!(clips[2].get("fx").is_none());
+        assert!(mapped.warnings.is_empty(), "{:?}", mapped.warnings);
+
+        // options.hud:"none" is the job-wide clean baseline; per-clip hud overrides win
+        let mut opt = sample_request();
+        opt.options.hud = "none".into();
+        opt.jobs[0].clips[0].preset = Some(json!({ "effects": { "hud": "full" } }));
+        let mapped = build_engine_job(&opt, &demos_for(&opt), "stamp").unwrap();
+        assert_eq!(mapped.job["hud"], "none");
+        let clips = mapped.job["clips"].as_array().unwrap();
+        assert_eq!(clips[0]["clean"], false);
+        assert!(clips[0].get("fx").is_some());
+        assert_eq!(clips[1]["clean"], true);
+        assert!(clips[1].get("fx").is_none());
+        assert_eq!(clips[2]["clean"], true);
+
+        // default options.hud:"full" keeps clean:false byte parity
+        let base = build_engine_job(&sample_request(), &demos_for(&req), "stamp").unwrap();
+        assert!(
+            base.job["clips"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["clean"] == false)
+        );
+    }
+
+    #[test]
+    fn camera_insert_speed_maps_only_when_not_default() {
+        let mut req = sample_request();
+        req.jobs[0].clips[0].preset = Some(json!({
+            "camera": {
+                "mode": "orbit", "anchor": "last-kill", "target": "victim",
+                "startDelaySec": 0.0, "durationSec": 0.5, "speed": 0.7
+            }
+        }));
+        req.jobs[0].clips[0].camera_anchors = Some(camera_anchors_for(1200));
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        let clips = mapped.job["clips"].as_array().unwrap();
+        let insert = &clips[0]["inserts"][0];
+        assert_eq!(insert["speed"], 0.7);
+        assert_eq!(mapped.clips[0].camera.as_ref().unwrap()["speed"], 0.7);
+
+        // default 0.4x omits the new key so requests/presets using defaults keep prior shape
+        req.jobs[0].clips[0].preset = Some(json!({
+            "camera": {
+                "mode": "orbit", "anchor": "last-kill", "target": "victim",
+                "startDelaySec": 0.0, "durationSec": 0.5
+            }
+        }));
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        let insert = &mapped.job["clips"][0]["inserts"][0];
+        assert!(insert.get("speed").is_none(), "{insert}");
+        assert_eq!(mapped.clips[0].camera.as_ref().unwrap()["speed"], 0.4);
+
+        // out-of-range speeds clamp to the sidecar 0.25..=1.0 contract before mapping
+        req.jobs[0].clips[0].preset = Some(json!({
+            "camera": {
+                "mode": "orbit", "anchor": "last-kill", "target": "victim",
+                "startDelaySec": 0.0, "durationSec": 0.5, "speed": 3.0
+            }
+        }));
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        assert_eq!(mapped.job["clips"][0]["inserts"][0]["speed"], 1.0);
+    }
+
+    #[test]
+    fn camera_phases_map_to_multiple_inserts_with_deterministic_metadata() {
+        let mut req = sample_request();
+        req.jobs[0].clips[0].preset = Some(json!({
+            "effects": { "slowmo": true },
+            "camera": {
+                "phases": [
+                    {
+                        "mode": "orbit", "anchor": "last-kill", "target": "victim",
+                        "startDelaySec": 0.0, "durationSec": 0.5, "speed": 0.5
+                    },
+                    {
+                        "mode": "static", "anchor": "clip-end", "target": "victim",
+                        "startDelaySec": 0.0, "durationSec": 0.5, "speed": 0.8
+                    }
+                ]
+            }
+        }));
+        req.jobs[0].clips[0].camera_anchors = Some(camera_anchors_for(1200));
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        assert!(mapped.warnings.is_empty(), "{:?}", mapped.warnings);
+        let clips = mapped.job["clips"].as_array().unwrap();
+        // camera phases never leak into fx; effects mapping stays the existing shape
+        assert_eq!(clips[0]["fx"], json!({ "slowmo": true }));
+        let inserts = clips[0]["inserts"].as_array().unwrap();
+        assert_eq!(inserts.len(), 2);
+        assert_eq!(inserts[0]["kill"], 1200);
+        assert_eq!(inserts[0]["from"], 1200);
+        assert_eq!(inserts[0]["to"], 1232);
+        assert_eq!(inserts[0]["speed"], 0.5);
+        assert_eq!(inserts[1]["kill"], 2000);
+        assert_eq!(inserts[1]["from"], 2000);
+        assert_eq!(inserts[1]["to"], 2032);
+        assert_eq!(inserts[1]["speed"], 0.8);
+        assert_ne!(inserts[0]["xml"], inserts[1]["xml"]);
+        assert!(inserts[0]["xml"].as_str().unwrap().starts_with("<?xml"));
+        assert!(inserts[1]["xml"].as_str().unwrap().starts_with("<?xml"));
+        // clips without camera keep no inserts key; metadata follows flattened clip order
+        assert!(clips[1].get("inserts").is_none());
+        assert!(clips[2].get("inserts").is_none());
+        assert!(mapped.clips[1].camera.is_none());
+
+        let cam = mapped.clips[0].camera.as_ref().unwrap();
+        assert_eq!(cam["used"], true);
+        assert_eq!(cam["fallback"], false);
+        assert_eq!(cam["take"], "insert");
+        assert_eq!(cam["mode"], "orbit");
+        assert_eq!(cam["planHash"].as_str().unwrap().len(), 16);
+        let phases = cam["phases"].as_array().unwrap();
+        assert_eq!(phases.len(), 2);
+        assert_eq!(phases[0]["mode"], "orbit");
+        assert_eq!(
+            phases[0]["window"],
+            json!({ "startTick": 1200, "endTick": 1232 })
+        );
+        assert_eq!(phases[0]["speed"], 0.5);
+        assert_eq!(phases[1]["mode"], "static");
+        assert_eq!(
+            phases[1]["window"],
+            json!({ "startTick": 2000, "endTick": 2032 })
+        );
+        assert_eq!(phases[1]["speed"], 0.8);
+        assert_eq!(phases[0]["warnings"], json!([]));
+        assert_eq!(phases[1]["warnings"], json!([]));
+
+        // deterministic mapping and plan hash
+        let mapped_b = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        assert_eq!(mapped.job, mapped_b.job);
+        assert_eq!(mapped.clips[0].camera, mapped_b.clips[0].camera);
+        // single legacy phase metadata never gains a phases key
+        let mut single = sample_request();
+        single.jobs[0].clips[0].preset = Some(json!({
+            "camera": {
+                "mode": "orbit", "anchor": "last-kill", "target": "victim",
+                "startDelaySec": 0.0, "durationSec": 0.5
+            }
+        }));
+        single.jobs[0].clips[0].camera_anchors = Some(camera_anchors_for(1200));
+        let mapped_single = build_engine_job(&single, &demos_for(&single), "stamp").unwrap();
+        assert!(
+            mapped_single.clips[0]
+                .camera
+                .as_ref()
+                .unwrap()
+                .get("phases")
+                .is_none()
+        );
+        assert!(
+            mapped_single.job["clips"][0]["inserts"][0]
+                .get("speed")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn camera_phase_fallbacks_and_overlap_warn_without_failing() {
+        // overlapping phases: first phase stays usable, second is skipped with a warning
+        let mut req = sample_request();
+        req.jobs[0].clips[0].preset = Some(json!({
+            "camera": { "phases": [
+                { "mode": "orbit", "anchor": "last-kill", "target": "victim", "startDelaySec": 0.0, "durationSec": 0.5 },
+                { "mode": "zoom", "anchor": "last-kill", "target": "victim", "startDelaySec": 0.0, "durationSec": 0.5 }
+            ] }
+        }));
+        req.jobs[0].clips[0].camera_anchors = Some(camera_anchors_for(1200));
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        let clips = mapped.job["clips"].as_array().unwrap();
+        assert_eq!(clips[0]["inserts"].as_array().unwrap().len(), 1);
+        let cam = mapped.clips[0].camera.as_ref().unwrap();
+        assert_eq!(cam["used"], true);
+        assert_eq!(cam["phases"][1]["used"], false);
+        assert_eq!(cam["phases"][1]["fallback"], true);
+        assert!(
+            mapped
+                .warnings
+                .iter()
+                .any(|w| w.contains("clip-a") && w.contains("overlaps"))
+        );
+
+        // missing anchors: every phase falls back softly to POV, no inserts, warnings surfaced
+        let mut req = sample_request();
+        req.jobs[0].clips[0].preset = Some(json!({
+            "camera": { "phases": [
+                { "mode": "orbit", "anchor": "last-kill", "target": "victim" },
+                { "mode": "static", "anchor": "clip-end", "target": "victim" }
+            ] }
+        }));
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        assert!(mapped.job["clips"][0].get("inserts").is_none());
+        let cam = mapped.clips[0].camera.as_ref().unwrap();
+        assert_eq!(cam["used"], false);
+        assert_eq!(cam["fallback"], true);
+        assert_eq!(cam["take"], "pov");
+        assert_eq!(cam["phases"].as_array().unwrap().len(), 2);
+        assert!(
+            mapped
+                .warnings
+                .iter()
+                .any(|w| w.contains("camera phase 1:"))
+        );
+        assert!(
+            mapped
+                .warnings
+                .iter()
+                .any(|w| w.contains("camera phase 2:"))
+        );
+
+        // more than 3 phases / invalid entries surface parser warnings and stay bounded
+        let mut req = sample_request();
+        req.jobs[0].clips[0].preset = Some(json!({
+            "camera": { "phases": [
+                { "mode": "orbit", "anchor": "last-kill", "target": "victim", "startDelaySec": 0.0, "durationSec": 0.5 },
+                { "mode": "nope" },
+                { "mode": "zoom", "anchor": "clip-end", "target": "victim", "startDelaySec": 0.0, "durationSec": 0.5 },
+                { "mode": "static", "anchor": "round-end", "target": "victim" }
+            ] }
+        }));
+        req.jobs[0].clips[0].camera_anchors = Some(camera_anchors_for(1200));
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        let cam = mapped.clips[0].camera.as_ref().unwrap();
+        assert_eq!(cam["phases"].as_array().unwrap().len(), 2);
+        assert!(mapped.warnings.iter().any(|w| w.contains("phase 2")));
+        assert!(
+            mapped
+                .warnings
+                .iter()
+                .any(|w| w.contains("at most 3 phases"))
+        );
+        assert!(mapped.clips[0].camera.is_some());
     }
 
     #[test]
