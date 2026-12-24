@@ -1566,9 +1566,9 @@ mod tests {
         let (team, mode, warn) = resolve_voice("team", &player, &roster);
         assert_eq!(mode, "team");
         assert!(warn.is_none());
-        assert_eq!(team, ((1u32 << 31) as i64, 0));
-        // slot 64 lives in the high word bit 31 (never a negative 64-bit value)
-        assert_eq!(team.1, (1u32 << 31) as i64);
+        // slot 32 lives in low word bit 31; slot 64 (same team) lives in high word bit 31
+        // (never a negative 64-bit value)
+        assert_eq!(team, ((1u32 << 31) as i64, (1u32 << 31) as i64));
         // slot 33 is high word bit 0; enemy picks the opposite team
         let (enemy, mode, warn) = resolve_voice("enemy", &player, &roster);
         assert_eq!(mode, "enemy");
