@@ -50,6 +50,11 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           rustc --version
           cargo --version
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          workspaces: ". -> target"
+          cache-on-failure: true
       # The workspace (core + app) is Windows-only: core has unconditional windows_sys
       # imports and the app has Windows-only build/runtime dependencies, so it cannot
       # be compiled or tested on ubuntu-latest.
