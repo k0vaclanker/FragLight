@@ -264,14 +264,6 @@ impl Role {
             _ => None,
         }
     }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Role::Pov => "pov",
-            Role::Victim => "victim",
-            Role::Killer => "killer",
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -333,10 +325,13 @@ fn as_u32_value(value: &Value, what: &str) -> Result<u32, String> {
     {
         return Ok(n as u32);
     }
-    if let Some(n) = value.as_f64() {
-        if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= u32::MAX as f64 {
-            return Ok(n as u32);
-        }
+    if let Some(n) = value.as_f64()
+        && n.is_finite()
+        && n >= 0.0
+        && n.fract() == 0.0
+        && n <= u32::MAX as f64
+    {
+        return Ok(n as u32);
     }
     Err(format!("{what} must be a non-negative integer"))
 }
@@ -634,6 +629,7 @@ pub struct CameraPlan {
 
 /// Inputs from the clip/job that are not part of `cameraAnchors`.
 pub struct CameraCtx<'a> {
+    #[allow(dead_code)]
     pub clip_start: u32,
     pub clip_end: u32,
     pub tickrate: u32,
@@ -658,8 +654,8 @@ fn probe_geometry_path(path: Option<&str>) -> (bool, Option<String>) {
     match File::open(file) {
         Ok(mut f) => {
             let mut byte = [0u8; 1];
-            match f.read(&mut byte) {
-                Ok(_) => (true, None),
+            match f.read_exact(&mut byte) {
+                Ok(()) => (true, None),
                 Err(e) => (
                     false,
                     Some(format!(
