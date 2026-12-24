@@ -216,6 +216,10 @@ pub struct Job {
     // extra console commands applied to the startup cfg (from user settings), one line each
     #[serde(default)]
     setup_commands: Vec<String>,
+    // run scripts/fixdemo.cjs on the demos before recording (GUI default); the sidecar disables it so it
+    // never modifies the user's original demo or requires Node
+    #[serde(default = "yes")]
+    fix_demo: bool,
     // stretch 4:3 to 16:9 (stretched, like pro players)
     #[serde(default)]
     stretch: bool,
@@ -1453,8 +1457,6 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
     // keep recording when the game isn't focused (you can go to the browser): unfocused CS2 by default
     // sleeps between frames and mutes audio, so recording would crawl and audio.wav would be silent
     c += "engine_no_focus_sleep 0\nsnd_mute_losefocus 0\n";
-    // Best-effort POV lock snippet (HLAE ships it); if missing, direct spec_player commands still run.
-    c += "mirv_script_load \"mirv_script_spec_lock.js\"\n";
     // Extra setup commands from the user settings: trimmed, single-line, no control characters.
     for cmd in &j.setup_commands {
         let cmd = cmd.trim();
@@ -1486,8 +1488,10 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
     }
     c += "mirv_cmd clear\n";
     // Settings needed after every demo load (the game opens the job's next demos by itself,
-    // see cf_<i>_load below)
-    let mut per_demo = format!("spec_show_xray {}\n", j.xray as u8);
+    // see cf_<i>_load below). The POV lock snippet is loaded once the demo is playing (best-effort;
+    // if the snippet is missing, direct spec_player commands still run).
+    let mut per_demo = "mirv_script_load \"mirv_script_spec_lock.js\"\n".to_string();
+    per_demo += &format!("spec_show_xray {}\n", j.xray as u8);
         // with our own HUD the game HUD is hidden too: the killfeed stays, the rest is drawn over the video
     per_demo += &format!("cl_draw_only_deathnotices {}\n", (j.hud == "killfeed" || j.hud == "match") as u8);
         // "As in game": the HUD of whoever we spectate, as they saw it. Off and on again after every
@@ -1545,10 +1549,13 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         }
             // at every clip start: cheat cvars get reset after playdemo of the next demo
         if j.potato { sky_on += POTATO_CMDS; }
-        files.push((
-            format!("cf_{}_s", i),
-            format!("{sky_on}spec_player {target}\nmirv_streams record start\n"),
-        ));
+        let mut start_cfg = format!("{sky_on}spec_player {target}\n");
+        if let Some(slot) = lock_slot {
+            // harmless re-issue if cf_<i>_pre was missed on a very early clip
+            start_cfg += &format!("mirv_script_spec_lock {slot}\n");
+        }
+        start_cfg += "mirv_streams record start\n";
+        files.push((format!("cf_{}_s", i), start_cfg));
         // third-person inserts go last in the recording (after replays and the spawn reaction)
         let fin = if cl.inserts.is_empty() { format!("cf_{i}_e") } else { format!("cf_{i}_ins0") };
         let mut end = String::from("mirv_streams record end\n");
@@ -2200,7 +2207,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
     // Last line of defense against FACEIT demos with a chicken (CS2 crashes on playdemo): parse.cjs fixes the
     // demo when it's opened, but it may have been parsed earlier, and the skinned copy is written anew. An intact
     // demo isn't changed; the check takes about a second per demo.
-    if !reuse {
+    if !reuse && job.fix_demo {
         let mut demos: Vec<&str> = vec![job.demo.as_str()];
         for c in &job.clips { if let Some(d) = c.demo.as_deref() { if !demos.contains(&d) { demos.push(d); } } }
         for d in demos {
@@ -3019,7 +3026,10 @@ mod sidecar_tests {
         assert!(head.contains("mirv_cmd addAtTick 96 \"exec clipforge_arm\"\n"));
         assert_eq!(file(&files, "clipforge_arm"), "exec clipforge_run\n");
         assert!(run.starts_with("mirv_cmd clear\n"));
-        assert!(head.contains("mirv_script_load \"mirv_script_spec_lock.js\"\n"));
+        // snippet is loaded per demo (after the demo loaded, before clip schedules), not in startup head
+        assert!(!head.contains("mirv_script_load"));
+        assert!(run.contains("mirv_script_load \"mirv_script_spec_lock.js\"\n"));
+        assert!(run.find("mirv_script_load").unwrap() < run.find("spec_show_xray").unwrap());
     }
 
     #[test]
@@ -3029,6 +3039,8 @@ mod sidecar_tests {
         assert_eq!(file(&files, "clipforge_arm"), "bind f10 \"exec clipforge_run\"\n");
         assert!(run.starts_with("bind f10 \"exec clipforge_busy\"\nmirv_cmd clear\n"));
         assert_eq!(file(&files, "clipforge_loading"), "echo \"FragLight: the demo is still loading, press the key once it plays\"\n");
+        assert!(!head.contains("mirv_script_load"));
+        assert!(run.contains("mirv_script_load \"mirv_script_spec_lock.js\"\n"));
     }
 
     #[test]
@@ -3055,9 +3067,10 @@ mod sidecar_tests {
         let start = "mirv_cmd addAtTick 1000 \"exec cf_0_s\"\n";
         assert!(run.contains(pre) && run.contains(start));
         assert!(run.find(pre).unwrap() < run.find(start).unwrap());
-        // clip start also targets the numeric slot (never the display name)
-        assert!(file(&files, "cf_0_s").contains("spec_player 3\nmirv_streams record start\n"));
-        assert!(!file(&files, "cf_0_s").contains("spec_player a"));
+        // clip start also targets the numeric slot (never the display name) and re-issues the lock
+        let start_cfg = file(&files, "cf_0_s");
+        assert!(start_cfg.contains("spec_player 3\nmirv_script_spec_lock 3\nmirv_streams record start\n"), "{start_cfg}");
+        assert!(!start_cfg.contains("spec_player a"));
         // replay/tail/insert paths release the lock so they don't fight other camera targets
         assert!(file(&files, "cf_0_rep0").contains("mirv_script_spec_lock 0\n"));
         assert!(file(&files, "cf_0_tail").contains("mirv_script_spec_lock 0\n"));
@@ -3084,7 +3097,9 @@ mod sidecar_tests {
             file(&files, "cf_0_pre"),
             "mirv_script_spec_lock 0\nspec_mode 2\nspec_player \"KÁZSÉ quit ♿\"\n"
         );
-        assert!(file(&files, "cf_0_s").contains("spec_player \"KÁZSÉ quit ♿\"\n"));
+        let start_cfg = file(&files, "cf_0_s");
+        assert!(start_cfg.contains("spec_player \"KÁZSÉ quit ♿\"\nmirv_streams record start\n"));
+        assert!(!start_cfg.contains("mirv_script_spec_lock"), "{start_cfg}");
         let pre = file(&files, "cf_0_pre");
         assert!(!pre.contains(';'));
         assert!(!pre.contains('\r'));
@@ -3147,5 +3162,15 @@ mod sidecar_tests {
         assert_eq!(part_file_name(1), "part_01.mp4");
         assert_eq!(part_file_name(99), "part_99.mp4");
         assert_eq!(part_file_name(100), "part_100.mp4");
+    }
+
+    #[test]
+    fn fix_demo_defaults_true_and_can_be_disabled() {
+        let default_job: Job = serde_json::from_value(job_json(false, &[])).unwrap();
+        assert!(default_job.fix_demo);
+        let mut disabled_json = job_json(false, &[]);
+        disabled_json["fixDemo"] = serde_json::json!(false);
+        let disabled: Job = serde_json::from_value(disabled_json).unwrap();
+        assert!(!disabled.fix_demo);
     }
 }

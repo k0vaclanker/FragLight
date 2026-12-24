@@ -368,6 +368,7 @@ pub fn build_engine_job(
         "startKey": options.start_key,
         "autoStart": options.auto_start,
         "setupCommands": options.setup_commands,
+        "fixDemo": false,
         "stretch": false,
         "merge": false,
         "keepParts": false,
@@ -583,6 +584,7 @@ mod tests {
         assert_eq!(j["autoStart"], true);
         assert_eq!(j["startKey"], "f10");
         assert_eq!(j["setupCommands"], json!(["cl_drawhud 1", "cl_draw_only_deathnotices 0"]));
+        assert_eq!(j["fixDemo"], false);
         assert_eq!(j["reshade"], false);
         assert_eq!(j["pixel"]["weapons"], false);
         assert_eq!(j["music"], Value::Null);
@@ -641,6 +643,7 @@ mod tests {
         assert_eq!(mapped.job["hud"], "full");
         assert_eq!(mapped.job["fov"], 90);
         assert_eq!(mapped.job["startKey"], "f10");
+        assert_eq!(mapped.job["fixDemo"], false);
         assert_eq!(mapped.job["clips"][0]["accountId"], 0);
     }
 

@@ -533,6 +533,7 @@ mod tests {
             "ureq",
             "reqwest",
             "download(",
+            "fixdemo.cjs",
             "http://",
             "https://",
         ];

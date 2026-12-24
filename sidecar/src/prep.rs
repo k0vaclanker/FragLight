@@ -354,6 +354,7 @@ mod tests {
         assert_eq!(job["out"].as_str(), Some(want_out.as_str()));
         assert_eq!(job["merge"], false);
         assert_eq!(job["autoStart"], true);
+        assert_eq!(job["fixDemo"], false);
         assert_eq!(job["setupCommands"], json!(["cl_drawhud 1"]));
         let clips = job["clips"].as_array().unwrap();
         assert_eq!(clips.len(), 3);

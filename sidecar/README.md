@@ -95,17 +95,22 @@ Async events have no `id`:
 - Engine options: `width`/`height`/`fps` from `hlae`; `fov` default 90; `hud` default `"full"`;
   `xray`; `hideDemoUi: true`; `blur:false`; `merge:false`; `keepParts:false`;
   `partsDir: workDir/parts`; `out: workDir`; `setupCommands`; `autoStart` default true;
-  `startKey` default `"f10"`. Effects/music/skins/ReShade/Pixel world are disabled for parity.
+  `startKey` default `"f10"`; `fixDemo: false` (the sidecar never runs `fixdemo.cjs`, so it cannot
+  modify the user's original demo and does not require Node). Effects/music/skins/ReShade/Pixel
+  world are disabled for parity.
 - Engine changes in core: `Job.autoStart` (skip F10 binding, `clipforge_arm.cfg` runs
-  `clipforge_run`), `Job.setupCommands` applied to the startup cfg, POV targeting parity
-  (`mirv_script_load "mirv_script_spec_lock.js"`, `cf_<i>_pre` ~32 ticks before clip start:
+  `clipforge_run`), `Job.setupCommands` applied to the startup cfg, `Job.fixDemo` default true for
+  the GUI (sidecar sets false), POV targeting parity (`mirv_script_load "mirv_script_spec_lock.js"`
+  in the per-demo cfg after the demo loads, `cf_<i>_pre` ~32 ticks before clip start:
   `mirv_script_spec_lock 0`, `spec_mode 2`, `spec_player <slot>`/`"<sanitized name>"`, lock when
-  numeric; slots 1..=64 and slot 0 with non-empty sanitized name fallback).
+  numeric, plus a harmless lock re-issue in `cf_<i>_s`; slots 1..=64 and slot 0 with non-empty
+  sanitized name fallback).
 - `closeRunningCs2` (default `false`): when true the sidecar closes an existing CS2 before
   `start_render_json`; when false core returns a clear "CS2 is already running" error.
 - `keepRaw` is accepted in the schema; raw takes remain in `workDir/.clipforge_last` under core's
-  existing cache behavior (DemoLab owns final `workDir` cleanup). `node.path`/`parserDir` are passed
-  to core only when usable; nothing is downloaded.
+  existing cache behavior. DemoLab owns final `workDir` cleanup and preserves workDir when `keepRaw`
+  is set. `node.path`/`parserDir` are passed to core only when usable; nothing is downloaded and
+  `fixdemo.cjs` is skipped in the sidecar path.
 
 ## Tests
 
