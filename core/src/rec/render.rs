@@ -3356,6 +3356,9 @@ mod clip_fx_tests {
             "demo": "x.dem", "hlae": "h", "cs2": "c", "out": "o", "fps": 60, "blur": false, "fov": 90,
             "width": 1280, "height": 960, "crf": 18, "vmFov": 68.0, "vmX": 2.5, "vmY": 0.0, "vmZ": -1.5,
             "voiceIndices": 0, "voiceIndicesHigh": 0,
+            "hud": "full", "xray": false, "keys": false, "replayMark": false, "replayVoice": false,
+            "slowmo": false, "damage": false, "killFlash": false, "flashColor": "",
+            "hsZoom": false, "editFx": false, "fixDemo": false, "autoStart": false,
             "clips": clips,
         })
     }
