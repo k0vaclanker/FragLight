@@ -288,7 +288,7 @@ fn resolve_voice(
                     (0, 0),
                     "none",
                     Some(format!(
-                        "voice "{mode}" needs roster[] with the player's team; falling back to "none""
+                        "voice \"{mode}\" needs roster[] with the player's team; falling back to \"none\""
                     )),
                 );
             };
