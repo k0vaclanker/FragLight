@@ -1115,6 +1115,7 @@ fn build_camera_xml(
     start: u32,
     end: u32,
     tickrate: u32,
+    step_ticks: u32,
     game_time_offset: f64,
 ) -> Result<String, String> {
     let tr = tickrate.max(1) as f64;
@@ -1132,7 +1133,7 @@ fn build_camera_xml(
         ]
     };
     let mut ticks = Vec::new();
-    let step = anchors.step_ticks.max(1);
+    let step = step_ticks.max(1);
     let mut tick = start;
     while tick < end {
         ticks.push(tick);
@@ -1361,7 +1362,15 @@ pub fn plan_clip_camera(
             format!("camera samples do not cover the camera window ({gap}); falling back to POV"),
         );
     }
-    let xml = match build_camera_xml(spec, &focus, start, end, tickrate, game_time_offset) {
+    let xml = match build_camera_xml(
+        spec,
+        &focus,
+        start,
+        end,
+        tickrate,
+        anchors.step_ticks,
+        game_time_offset,
+    ) {
         Ok(xml) => xml,
         Err(e) => {
             return fallback_plan(

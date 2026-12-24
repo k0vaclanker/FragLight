@@ -221,7 +221,7 @@ fn prepare_run_inner(
         let Some((filename, target)) = created else {
             return Err(format!(
                 "cannot find a free temporary demo path for {} in {} (owned files are never overwritten)",
-                job.demo_path.display(),
+                Path::new(&job.demo_path).display(),
                 tmp_dir.display()
             ));
         };

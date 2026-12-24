@@ -12,7 +12,9 @@ const PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZGMD
 pub struct Release {
     pub version: String,
     pub notes: String,
+    #[allow(dead_code)]
     url: String,
+    #[allow(dead_code)]
     signature: String,
 }
 

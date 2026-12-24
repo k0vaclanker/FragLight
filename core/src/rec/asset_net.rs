@@ -13,6 +13,7 @@ use std::time::Duration;
 pub struct ReleaseInfo {
     pub tag: String,
     pub url: String,
+    #[allow(dead_code)]
     pub asset_name: String,
     pub size: Option<u64>,
     pub sha256: Option<String>,
