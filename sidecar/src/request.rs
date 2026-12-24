@@ -1,7 +1,7 @@
 //! RecordingRequest schema and pure mapping to the engine `render::Job` JSON.
 //! Everything here is filesystem-free so mapping/validation can be unit tested; prep.rs handles paths/files.
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -175,19 +175,33 @@ pub fn join_path_str(base: &str, child: &str) -> String {
 pub fn sanitize_stamp(run_id: &str) -> String {
     let mapped: String = run_id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .take(48)
         .collect();
     let trimmed = mapped.trim_matches('_');
-    if trimmed.is_empty() { "render".into() } else { trimmed.to_string() }
+    if trimmed.is_empty() {
+        "render".into()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 pub fn resolve_account_id(player: &PlayerSpec) -> u64 {
     if let Some(id) = player.account_id {
         return id;
     }
-    let Some(raw) = player.steamid.as_deref() else { return 0 };
-    let Ok(steamid) = raw.trim().parse::<u64>() else { return 0 };
+    let Some(raw) = player.steamid.as_deref() else {
+        return 0;
+    };
+    let Ok(steamid) = raw.trim().parse::<u64>() else {
+        return 0;
+    };
     if steamid < STEAM64_BASE {
         return 0;
     }
@@ -242,7 +256,10 @@ pub fn validate_request(req: &RecordingRequest) -> Result<(), String> {
         }
         let slot = job.player.slot.unwrap_or(0);
         if slot > 64 {
-            return Err(format!("job {}: player slot must be between 0 and 64", job.id));
+            return Err(format!(
+                "job {}: player slot must be between 0 and 64",
+                job.id
+            ));
         }
         let name = job.player.name.clone().unwrap_or_default();
         validate_spec_target(slot as u8, &name).map_err(|e| format!("job {}: {e}", job.id))?;
@@ -377,7 +394,11 @@ pub fn build_engine_job(
         "ultra": false,
     });
 
-    Ok(MappedJob { job: job_json, clips: clip_refs, parts_dir })
+    Ok(MappedJob {
+        job: job_json,
+        clips: clip_refs,
+        parts_dir,
+    })
 }
 
 // Normalize slashes and collapse `.`/`..` lexically (used by pure path helpers and tests).
@@ -425,7 +446,8 @@ pub fn relative_inside_csgo(csgo_dir: &str, demo_path: &str) -> Option<String> {
     let base_key = base.to_ascii_lowercase();
     let demo_key = demo.to_ascii_lowercase();
     let base_trim = base_key.trim_end_matches('/');
-    if base_trim.is_empty() || demo_key.len() <= base_trim.len() || !demo_key.starts_with(base_trim) {
+    if base_trim.is_empty() || demo_key.len() <= base_trim.len() || !demo_key.starts_with(base_trim)
+    {
         return None;
     }
     if demo_key.as_bytes().get(base_trim.len()).copied() != Some(b'/') {
@@ -450,14 +472,22 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 fn sanitize_demo_stem(stem: &str) -> String {
     let mut out = String::new();
     for c in stem.chars() {
-        let c = if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' };
+        let c = if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            c
+        } else {
+            '_'
+        };
         if out.len() >= 40 {
             break;
         }
         out.push(c);
     }
     let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() { "demo".into() } else { trimmed.to_string() }
+    if trimmed.is_empty() {
+        "demo".into()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 // Deterministic unique .dem name for csgoDir/demolab_tmp (no network, no random).
@@ -471,7 +501,11 @@ pub fn temp_demo_filename(demo_path: &str) -> String {
     let plain = normalize_lexical_slashes(demo_path);
     let name = plain.rsplit('/').next().unwrap_or(&plain);
     let stem = if let Some((head, tail)) = name.rsplit_once('.') {
-        if tail.eq_ignore_ascii_case("dem") { head } else { name }
+        if tail.eq_ignore_ascii_case("dem") {
+            head
+        } else {
+            name
+        }
     } else {
         name
     };
@@ -556,21 +590,33 @@ mod tests {
         assert_eq!(req.options.fov, 90);
         assert_eq!(req.options.start_key, "f10");
         assert!(req.options.setup_commands.is_empty());
-        assert_eq!(csgo_dir(&req).to_string_lossy().replace('\\', "/"), "c/game/csgo");
+        assert_eq!(
+            csgo_dir(&req).to_string_lossy().replace('\\', "/"),
+            "c/game/csgo"
+        );
     }
 
     #[test]
     fn maps_request_to_engine_job_with_flat_order() {
         let req = sample_request();
         let demos = HashMap::from([
-            ("/opt/cs2/game/csgo/demos/a.dem".to_string(), "demos/a".to_string()),
-            ("/home/me/demos/b.dem".to_string(), "demolab_tmp/b-123".to_string()),
+            (
+                "/opt/cs2/game/csgo/demos/a.dem".to_string(),
+                "demos/a".to_string(),
+            ),
+            (
+                "/home/me/demos/b.dem".to_string(),
+                "demolab_tmp/b-123".to_string(),
+            ),
         ]);
         let mapped = build_engine_job(&req, &demos, "run-1").unwrap();
         let j = &mapped.job;
         assert_eq!(j["out"], "/tmp/fl/work/run-1");
         assert_eq!(j["partsDir"].as_str(), Some(mapped.parts_dir.as_str()));
-        assert_eq!(mapped.parts_dir.replace('\\', "/"), "/tmp/fl/work/run-1/parts");
+        assert_eq!(
+            mapped.parts_dir.replace('\\', "/"),
+            "/tmp/fl/work/run-1/parts"
+        );
         assert_eq!(j["merge"], false);
         assert_eq!(j["keepParts"], false);
         assert_eq!(j["blur"], false);
@@ -583,7 +629,10 @@ mod tests {
         assert_eq!(j["fps"], 60);
         assert_eq!(j["autoStart"], true);
         assert_eq!(j["startKey"], "f10");
-        assert_eq!(j["setupCommands"], json!(["cl_drawhud 1", "cl_draw_only_deathnotices 0"]));
+        assert_eq!(
+            j["setupCommands"],
+            json!(["cl_drawhud 1", "cl_draw_only_deathnotices 0"])
+        );
         assert_eq!(j["fixDemo"], false);
         assert_eq!(j["reshade"], false);
         assert_eq!(j["pixel"]["weapons"], false);
@@ -596,7 +645,10 @@ mod tests {
             ("job-2", "clip-c", 2),
         ];
         for (c, (job, clip, idx)) in mapped.clips.iter().zip(want_refs) {
-            assert_eq!((c.job_id.as_str(), c.clip_id.as_str(), c.index), (job, clip, idx));
+            assert_eq!(
+                (c.job_id.as_str(), c.clip_id.as_str(), c.index),
+                (job, clip, idx)
+            );
         }
         let clips = j["clips"].as_array().unwrap();
         assert_eq!(clips.len(), 3);
@@ -651,17 +703,29 @@ mod tests {
     fn validates_slot_name_and_clip_ranges() {
         let mut req = sample_request();
         req.jobs[1].player.slot = Some(65);
-        assert!(validate_request(&req).unwrap_err().contains("between 0 and 64"));
+        assert!(
+            validate_request(&req)
+                .unwrap_err()
+                .contains("between 0 and 64")
+        );
         req.jobs[1].player.slot = Some(0);
         req.jobs[1].player.name = Some("  \";\r\n ".into());
-        assert!(validate_request(&req).unwrap_err().contains("no recording slot or usable name"));
+        assert!(
+            validate_request(&req)
+                .unwrap_err()
+                .contains("no recording slot or usable name")
+        );
         req.jobs[1].player.name = Some("KÁZSÉ♿♿".into());
         assert!(validate_request(&req).is_ok());
         req.jobs[0].clips[0].end_tick = req.jobs[0].clips[0].start_tick;
         assert!(validate_request(&req).unwrap_err().contains("endTick"));
         req.jobs[0].clips[0].end_tick = 2000;
         req.options.hud = "weird".into();
-        assert!(validate_request(&req).unwrap_err().contains("unsupported hud"));
+        assert!(
+            validate_request(&req)
+                .unwrap_err()
+                .contains("unsupported hud")
+        );
         req.options.hud = "full".into();
         req.jobs.clear();
         assert!(validate_request(&req).unwrap_err().contains("jobs"));
@@ -669,15 +733,31 @@ mod tests {
 
     #[test]
     fn resolves_account_id_from_explicit_or_steamid() {
-        let explicit = PlayerSpec { account_id: Some(999), steamid: Some("bad".into()), ..Default::default() };
+        let explicit = PlayerSpec {
+            account_id: Some(999),
+            steamid: Some("bad".into()),
+            ..Default::default()
+        };
         assert_eq!(resolve_account_id(&explicit), 999);
-        let valid = PlayerSpec { steamid: Some((STEAM64_BASE + 77).to_string()), ..Default::default() };
+        let valid = PlayerSpec {
+            steamid: Some((STEAM64_BASE + 77).to_string()),
+            ..Default::default()
+        };
         assert_eq!(resolve_account_id(&valid), 77);
-        let base = PlayerSpec { steamid: Some(STEAM64_BASE.to_string()), ..Default::default() };
+        let base = PlayerSpec {
+            steamid: Some(STEAM64_BASE.to_string()),
+            ..Default::default()
+        };
         assert_eq!(resolve_account_id(&base), 0);
-        let too_small = PlayerSpec { steamid: Some("123".into()), ..Default::default() };
+        let too_small = PlayerSpec {
+            steamid: Some("123".into()),
+            ..Default::default()
+        };
         assert_eq!(resolve_account_id(&too_small), 0);
-        let too_big = PlayerSpec { steamid: Some((STEAM64_BASE + u32::MAX as u64 + 1).to_string()), ..Default::default() };
+        let too_big = PlayerSpec {
+            steamid: Some((STEAM64_BASE + u32::MAX as u64 + 1).to_string()),
+            ..Default::default()
+        };
         assert_eq!(resolve_account_id(&too_big), 0);
         let missing = PlayerSpec::default();
         assert_eq!(resolve_account_id(&missing), 0);
@@ -700,8 +780,14 @@ mod tests {
         );
         // outside or merely prefix-similar paths are not considered inside
         assert_eq!(relative_inside_csgo(csgo, "/home/me/x.dem"), None);
-        assert_eq!(relative_inside_csgo(csgo, "/opt/cs2/game/csgo2/x.dem"), None);
-        assert_eq!(relative_inside_csgo(csgo, "/opt/cs2/game/csgo/../other/x.dem"), None);
+        assert_eq!(
+            relative_inside_csgo(csgo, "/opt/cs2/game/csgo2/x.dem"),
+            None
+        );
+        assert_eq!(
+            relative_inside_csgo(csgo, "/opt/cs2/game/csgo/../other/x.dem"),
+            None
+        );
     }
 
     #[test]
@@ -713,7 +799,10 @@ mod tests {
         assert_ne!(a, c);
         assert!(a.ends_with(".dem"));
         assert!(a.starts_with("My_Demo__1-"), "{a}");
-        assert!(a.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.'));
+        assert!(
+            a.chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
+        );
         let play = temp_demo_play_path(&a);
         assert!(play.starts_with("demolab_tmp/"));
         assert!(!play.ends_with(".dem"));

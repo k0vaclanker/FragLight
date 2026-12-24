@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use clipforge_core::rec::host::{Ev, Sink};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use prep::PreparedRun;
 use protocol::Request;
@@ -26,7 +26,9 @@ struct Emitter {
 
 impl Emitter {
     fn new() -> Self {
-        Emitter { out: Arc::new(Mutex::new(io::stdout())) }
+        Emitter {
+            out: Arc::new(Mutex::new(io::stdout())),
+        }
     }
 
     // One complete JSON object per line, flushed immediately. Stdout is protocol-only.
@@ -70,7 +72,11 @@ impl Gate {
     fn new(emitter: Emitter) -> Self {
         Gate {
             emitter,
-            state: Arc::new(Mutex::new(GateState { open: false, closed: false, pending: Vec::new() })),
+            state: Arc::new(Mutex::new(GateState {
+                open: false,
+                closed: false,
+                pending: Vec::new(),
+            })),
         }
     }
 
@@ -144,7 +150,10 @@ struct AppState {
 
 impl AppState {
     fn new() -> Self {
-        AppState { emitter: Emitter::new(), active: Arc::new(Mutex::new(None)) }
+        AppState {
+            emitter: Emitter::new(),
+            active: Arc::new(Mutex::new(None)),
+        }
     }
 }
 
@@ -156,7 +165,11 @@ struct Outcome {
 
 impl Outcome {
     fn response(response: Value) -> Self {
-        Outcome { response: Some(response), open_gate: None, exit: false }
+        Outcome {
+            response: Some(response),
+            open_gate: None,
+            exit: false,
+        }
     }
 }
 
@@ -200,16 +213,19 @@ fn finish(ctx: &RunContext, terminal: Terminal) {
             Terminal::Error(m) if !m.trim().is_empty() => m.clone(),
             _ => "render stopped".to_string(),
         };
-        ctx.gate.send_terminal(protocol::cancelled_event(&ctx.run_id, &msg));
+        ctx.gate
+            .send_terminal(protocol::cancelled_event(&ctx.run_id, &msg));
         return;
     }
 
     match terminal {
         Terminal::Error(msg) => {
             if msg.trim() == "render stopped" {
-                ctx.gate.send_terminal(protocol::cancelled_event(&ctx.run_id, &msg));
+                ctx.gate
+                    .send_terminal(protocol::cancelled_event(&ctx.run_id, &msg));
             } else {
-                ctx.gate.send_terminal(protocol::error_event(&ctx.run_id, &msg, false));
+                ctx.gate
+                    .send_terminal(protocol::error_event(&ctx.run_id, &msg, false));
             }
         }
         Terminal::Done => {
@@ -255,7 +271,8 @@ fn finish(ctx: &RunContext, terminal: Terminal) {
                 warnings.push(msg.clone());
                 ctx.gate.send(protocol::warning_event(&ctx.run_id, msg));
             }
-            ctx.gate.send_terminal(protocol::done_event(&ctx.run_id, clips_json, warnings));
+            ctx.gate
+                .send_terminal(protocol::done_event(&ctx.run_id, clips_json, warnings));
         }
     }
 }
@@ -325,10 +342,18 @@ fn start_record(state: &AppState, req: &Request) -> Outcome {
         Ok(p) => p,
         Err(e) => return Outcome::response(protocol::err(id, "start_failed", &e)),
     };
-    prepared.warnings.extend(prep::configure_core_helpers(&recording));
+    prepared
+        .warnings
+        .extend(prep::configure_core_helpers(&recording));
 
-    let PreparedRun { run_id, job_json, clips, parts_dir, temp: temp_cleanup, warnings: prep_warnings } =
-        prepared;
+    let PreparedRun {
+        run_id,
+        job_json,
+        clips,
+        parts_dir,
+        temp: temp_cleanup,
+        warnings: prep_warnings,
+    } = prepared;
     let emitter = state.emitter.clone();
     let gate = Gate::new(emitter);
     let terminal = Arc::new(AtomicBool::new(false));
@@ -372,7 +397,11 @@ fn start_record(state: &AppState, req: &Request) -> Outcome {
         }
     }
 
-    let active_run = ActiveRun { run_id: run_id.clone(), cancel: cancel.clone(), temp: temp.clone() };
+    let active_run = ActiveRun {
+        run_id: run_id.clone(),
+        cancel: cancel.clone(),
+        temp: temp.clone(),
+    };
     {
         let mut guard = match state.active.lock() {
             Ok(g) => g,
@@ -488,7 +517,11 @@ fn main() {
         let req: Request = match serde_json::from_str(trimmed) {
             Ok(r) => r,
             Err(e) => {
-                let resp = protocol::err(&Value::Null, "invalid_json", &format!("invalid JSON request: {e}"));
+                let resp = protocol::err(
+                    &Value::Null,
+                    "invalid_json",
+                    &format!("invalid JSON request: {e}"),
+                );
                 state.emitter.line(&resp);
                 continue;
             }
@@ -540,7 +573,10 @@ mod tests {
         for src in sources {
             let prod = production(src);
             for word in forbidden {
-                assert!(!prod.contains(word), "forbidden sidecar call/dependency: {word}");
+                assert!(
+                    !prod.contains(word),
+                    "forbidden sidecar call/dependency: {word}"
+                );
             }
         }
         let cargo = include_str!("../Cargo.toml");
@@ -557,7 +593,11 @@ mod tests {
         let state = AppState::new();
         let out = dispatch(
             &state,
-            Request { id: json!(1), method: "hello".into(), params: json!({}) },
+            Request {
+                id: json!(1),
+                method: "hello".into(),
+                params: json!({}),
+            },
         );
         let resp = out.response.unwrap();
         assert_eq!(resp["id"], 1);
@@ -569,7 +609,11 @@ mod tests {
 
         let out = dispatch(
             &state,
-            Request { id: json!(2), method: "no.such.method".into(), params: json!({}) },
+            Request {
+                id: json!(2),
+                method: "no.such.method".into(),
+                params: json!({}),
+            },
         );
         let resp = out.response.unwrap();
         assert_eq!(resp["ok"], false);
@@ -577,7 +621,11 @@ mod tests {
 
         let out = dispatch(
             &state,
-            Request { id: json!(3), method: "record.start".into(), params: json!({}) },
+            Request {
+                id: json!(3),
+                method: "record.start".into(),
+                params: json!({}),
+            },
         );
         let resp = out.response.unwrap();
         assert_eq!(resp["ok"], false);
@@ -585,7 +633,11 @@ mod tests {
 
         let out = dispatch(
             &state,
-            Request { id: json!(4), method: "record.cancel".into(), params: json!({"runId": "x"}) },
+            Request {
+                id: json!(4),
+                method: "record.cancel".into(),
+                params: json!({"runId": "x"}),
+            },
         );
         let resp = out.response.unwrap();
         assert_eq!(resp["ok"], true);
@@ -593,7 +645,11 @@ mod tests {
 
         let out = dispatch(
             &state,
-            Request { id: json!(5), method: "shutdown".into(), params: json!({}) },
+            Request {
+                id: json!(5),
+                method: "shutdown".into(),
+                params: json!({}),
+            },
         );
         assert!(out.exit);
         assert_eq!(out.response.unwrap()["ok"], true);
