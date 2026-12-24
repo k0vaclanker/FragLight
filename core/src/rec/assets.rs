@@ -542,7 +542,7 @@ fn validate_asset_target(asset: &'static str, target: &AssetTarget) -> Result<As
                     return Err(format!("{asset} target file path is invalid: {file}"));
                 }
             }
-            if !target.files.iter().any(|file| file == expected_exe) {
+            if !target.files.iter().any(|file| file == &expected_exe) {
                 return Err(format!(
                     "ffmpeg target files must include the executable {expected_exe}"
                 ));
