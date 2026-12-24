@@ -477,7 +477,7 @@ mod tests {
         assert_eq!(resp["error"]["code"], "invalid_request");
 
         let mut bad = ffmpeg_target();
-        bad["url"] = json!("https://example.com/ffmpeg.zip");
+        bad["url"] = json!("https://github.com/evil/repo/releases/download/v1/ffmpeg.zip");
         let resp = dispatch("assets.check", json!({ "asset": "ffmpeg", "target": bad }));
         assert_eq!(resp["ok"], false);
         assert_eq!(resp["error"]["code"], "invalid_request");
@@ -487,6 +487,14 @@ mod tests {
                 .is_some_and(|m| m.contains("official upstream")),
             "{resp}"
         );
+        let mut placeholder = ffmpeg_target();
+        placeholder["url"] = json!("https://example.com/ffmpeg.zip");
+        let resp = dispatch(
+            "assets.check",
+            json!({ "asset": "ffmpeg", "target": placeholder }),
+        );
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["error"]["code"], "invalid_request");
 
         let resp = dispatch("assets.check", json!({ "asset": "pov" }));
         assert_eq!(resp["ok"], false);

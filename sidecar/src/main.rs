@@ -567,7 +567,13 @@ fn dispatch(state: &AppState, req: Request) -> Outcome {
             }
         }
         "assets.update" => {
-            if state.recording_active() {
+            if state.asset_update_active() {
+                Outcome::response(protocol::err(
+                    &req.id,
+                    "busy",
+                    "an asset update is already in progress",
+                ))
+            } else if state.recording_active() {
                 Outcome::response(protocol::err(&req.id, "busy", "a recording run is active"))
             } else {
                 assets::update(state, &req)
