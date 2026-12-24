@@ -1610,8 +1610,8 @@ mod tests {
         // 2-tick cadence from 1500..=1564 -> 33 points
         assert_eq!(points.len(), 33);
         // time uses gameTimeOffset + tick / tickrate
-        assert!(points[0].contains("t=\"12.50000\""), "{}", points[0]);
-        assert!(points[1].contains("t=\"12.53125\""), "{}", points[1]);
+        assert!(points[0].contains("t=\"35.93750\""), "{}", points[0]);
+        assert!(points[1].contains("t=\"35.96875\""), "{}", points[1]);
         let val = |line: &str, key: &str| -> f64 {
             let needle = format!(" {key}=\"");
             let start = line.find(&needle).unwrap() + needle.len();

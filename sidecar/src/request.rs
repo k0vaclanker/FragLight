@@ -1590,7 +1590,7 @@ mod tests {
         );
         // non-monotonic samples fail soft too
         let mut bad = camera_anchors_for(1200);
-        bad["players"][0]["samples"][1][0] = json!(999);
+        bad["players"][0]["samples"][1][0] = json!(400);
         req.jobs[0].clips[0].camera_anchors = Some(bad);
         let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
         assert!(mapped.job["clips"][0].get("inserts").is_none());
