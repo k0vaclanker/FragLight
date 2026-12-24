@@ -24,9 +24,11 @@
 > `FRAGLIGHT_TEST_DEMO=/path/demo.dem node --test scripts/hud.test.cjs`). This fork has **no
 > upstream release/auto-update path**: the inherited `BeanDx` self-updater
 > and automatic HLAE/FFmpeg/ReShade download/ensure helpers are disabled or local-only. During
-> recording the sidecar never touches the network; only explicit `assets.check`/`assets.update`
-> requests fetch pinned upstream assets (`assets/PINS.json`). The inherited GUI is otherwise
-> kept frozen/out of scope for the sidecar work.
+> recording the sidecar never touches the network; only explicit `assets.update` requests
+> download vetted DemoLab-supplied targets, while `assets.check` compares locally against the
+> supplied target (no upstream latest lookup). `assets/PINS.json` keeps only engine metadata
+> (patched `pov.sha256` + layout expectations). The inherited GUI is otherwise kept frozen/out of
+> scope for the sidecar work.
 
 <br>
 
@@ -167,9 +169,10 @@ demoparser2 reads kills, damage, positions and rounds out of the demo. For 3D, S
 
 - Windows 10 or 11
 - [Counter-Strike 2](https://store.steampowered.com/app/730) from Steam
-- HLAE and ffmpeg supplied locally (the headless sidecar can explicitly check/update pinned
-  upstream assets via `assets.check`/`assets.update`; there is no background download/self-update).
-  Automatic HLAE/FFmpeg/ReShade download helpers in core are disabled/local-only in this fork.
+- HLAE and ffmpeg supplied by the app (the headless sidecar can explicitly check locally / update
+  a vetted target via `assets.check`/`assets.update`; there is no background download,
+  self-update or upstream latest lookup). Automatic HLAE/FFmpeg/ReShade download helpers in core
+  are disabled/local-only in this fork.
 
 Source 2 Viewer CLI (~53 MB) is still fetched by the inherited GUI features that need it; Bodycam
 needs Unreal Engine 5.8 and a decent GPU. ReShade files must already be installed manually.

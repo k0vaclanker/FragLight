@@ -829,13 +829,22 @@ mod tests {
                 "spawn without stdout isolation near: {near}"
             );
         }
-        // The asset manager is the only core network path; it still uses the pinned asset module.
+        // The asset manager is the only core network path. The sidecar no longer queries
+        // upstream latest releases: explicit vetted targets drive checks/updates, and downloads
+        // are restricted to the official upstream release allowlist in core assets.rs.
         let asset_net = production(include_str!("../../core/src/rec/asset_net.rs"));
-        assert!(asset_net.contains("advancedfx/advancedfx"));
+        assert!(!asset_net.contains("advancedfx"));
+        assert!(!asset_net.contains("latest_release"));
         assert!(asset_net.contains("timeout_global"));
         let assets_core = production(include_str!("../../core/src/rec/assets.rs"));
-        assert!(assets_core.contains("asset_net::latest_release_info"));
+        assert!(!assets_core.contains("latest_release_info"));
         assert!(assets_core.contains("asset_net::download"));
+        assert!(assets_core.contains("HLAE_URL_PREFIX"));
+        assert!(assets_core.contains("FFMPEG_URL_PREFIX"));
+        assert!(assets_core.contains("validate_asset_target"));
+        let sidecar_assets = production(include_str!("assets.rs"));
+        assert!(sidecar_assets.contains("\"target\""));
+        assert!(sidecar_assets.contains("\"targets\""));
         let cargo = include_str!("../Cargo.toml");
         assert!(!cargo.contains("ureq"));
         assert!(!cargo.contains("iced"));

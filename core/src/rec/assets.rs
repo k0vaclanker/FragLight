@@ -1,9 +1,11 @@
 //! Explicit recording-asset management (Slice 5 binary ownership).
 //!
-//! Local status is filesystem-only; explicit check/update may use the network (official
-//! advancedfx/advancedfx HLAE releases and the pinned FFmpeg-Builds manifest in `assets/PINS.json`).
-//! The recording/render path never calls these network functions; the sidecar only invokes them
-//! from the explicit `assets.*` protocol methods.
+//! Local status/check are filesystem-only: the app (DemoLab `vendor/recording-assets/PIN.json`)
+//! supplies the vetted target (`version`, official HTTPS `url`, exact `size`, `sha256`, layout)
+//! for each asset. `assets.check` compares the installed copy against that target with no
+//! network; `assets.update` downloads only the supplied exact target URL after validating the
+//! official upstream allowlist and verifying size/SHA-256. The recording/render path never calls
+//! these functions; the sidecar only invokes them from explicit `assets.*` protocol methods.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -20,66 +22,81 @@ use crate::rec::render::no_window;
 
 const PINS_JSON: &str = include_str!("../../../assets/PINS.json");
 
+/// Official upstream release-download allowlist prefixes. Targets are rejected unless their URL
+/// starts with the exact prefix for the requested asset; no `releases/latest` or floating URL is
+/// accepted, and the sidecar never queries upstream latest itself.
+const HLAE_URL_PREFIX: &str = "https://github.com/advancedfx/advancedfx/releases/download/";
+const FFMPEG_URL_PREFIX: &str = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/";
+
 #[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
 struct Pins {
-    hlae: HlaePins,
-    ffmpeg: FfmpegPins,
     #[serde(default)]
-    pov: Option<PovPin>,
+    layout: Option<LayoutPins>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
-struct HlaePins {
-    source: Option<String>,
-    release_api: Option<String>,
-    releases: HashMap<String, HlaePin>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
-struct HlaePin {
-    asset: Option<String>,
-    url: String,
-    size: Option<u64>,
-    sha256: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
-struct FfmpegPins {
-    source: Option<String>,
-    version: String,
-    license: Option<String>,
-    assets: HashMap<String, FfmpegPin>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
-struct FfmpegPin {
-    archive: String,
-    url: String,
-    size: u64,
-    sha256: String,
-    root: Option<String>,
-    executable: String,
+struct LayoutPins {
     #[serde(default)]
-    files: Vec<String>,
+    hlae: Option<HlaeLayoutPin>,
+    #[serde(default)]
+    ffmpeg: Option<FfmpegLayoutPin>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
-struct PovPin {
-    version: Option<String>,
-    file: Option<String>,
-    sha256: String,
-    license: Option<String>,
-    note: Option<String>,
+struct HlaeLayoutPin {
+    #[serde(default)]
+    required_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+struct FfmpegLayoutPin {
+    #[serde(default)]
+    required_files: Vec<String>,
+    #[serde(default)]
+    executables: HashMap<String, String>,
 }
 
 fn pins() -> Pins {
     serde_json::from_str(PINS_JSON).expect("embedded assets/PINS.json is valid")
+}
+
+fn hlae_required_files() -> Vec<String> {
+    pins()
+        .layout
+        .and_then(|l| l.hlae)
+        .map(|h| h.required_files)
+        .filter(|files| !files.is_empty())
+        .unwrap_or_else(|| vec!["HLAE.exe".into(), "x64/AfxHookSource2.dll".into()])
+}
+
+fn ffmpeg_required_files() -> Vec<String> {
+    pins()
+        .layout
+        .and_then(|l| l.ffmpeg)
+        .map(|f| f.required_files)
+        .filter(|files| !files.is_empty())
+        .unwrap_or_else(|| vec!["LICENSE.txt".into()])
+}
+
+fn ffmpeg_expected_executable(platform: &str) -> String {
+    pins()
+        .layout
+        .and_then(|l| l.ffmpeg)
+        .and_then(|f| f.executables.get(platform).cloned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if platform == "win32" {
+                "bin/ffmpeg.exe".into()
+            } else {
+                "bin/ffmpeg".into()
+            }
+        })
 }
 
 pub fn normalize_version(v: &str) -> String {
@@ -163,6 +180,35 @@ fn same_path(a: &Path, b: &Path) -> bool {
             .to_ascii_lowercase()
     };
     norm(a) == norm(b)
+}
+
+/// A vetted asset target supplied by the app (DemoLab `vendor/recording-assets/PIN.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetTarget {
+    pub version: String,
+    pub url: String,
+    pub size: u64,
+    pub sha256: String,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub archive: Option<String>,
+    #[serde(default)]
+    pub root: Option<String>,
+    #[serde(default)]
+    pub executable: Option<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+/// Combined explicit targets for `source: "all"` (or keyed targets for a single asset request).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssetTargets {
+    #[serde(default)]
+    pub hlae: Option<AssetTarget>,
+    #[serde(default)]
+    pub ffmpeg: Option<AssetTarget>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -336,82 +382,6 @@ pub struct AssetsCheck {
     pub ffmpeg: Option<AssetCheck>,
 }
 
-fn pinned_hlae_release<'a>(pins: &'a Pins, tag: &str) -> Option<&'a HlaePin> {
-    pins.hlae
-        .releases
-        .get(tag)
-        .or_else(|| {
-            pins.hlae
-                .releases
-                .iter()
-                .find(|(k, _)| normalize_version(k) == normalize_version(tag))
-                .map(|(_, v)| v)
-        })
-}
-
-fn evaluate_hlae_release(current: Option<String>, rel: &asset_net::ReleaseInfo, pins: &Pins) -> AssetCheck {
-    let pinned = pinned_hlae_release(pins, &rel.tag);
-    let (sha256, size, verified_by) = if let Some(sha) = rel.sha256.clone() {
-        (
-            Some(sha),
-            rel.size,
-            Some("github_digest".to_string()),
-        )
-    } else if let Some(pin) = pinned {
-        (
-            Some(pin.sha256.clone()),
-            pin.size.or(rel.size),
-            Some("pinned_manifest".to_string()),
-        )
-    } else {
-        (None, rel.size, None)
-    };
-    let same = current
-        .as_deref()
-        .map(normalize_version)
-        .is_some_and(|v| v == normalize_version(&rel.tag));
-    let verifiable = sha256.is_some();
-    let update_available = verifiable && !same;
-    let error = if !verifiable && !same {
-        Some(format!(
-            "no verifiable SHA-256 digest for HLAE release {} (neither GitHub asset digest nor pinned manifest entry); update disabled",
-            rel.tag
-        ))
-    } else {
-        None
-    };
-    AssetCheck {
-        current,
-        latest: Some(rel.tag.clone()),
-        update_available,
-        url: Some(rel.url.clone()),
-        sha256,
-        size,
-        verified_by,
-        error,
-    }
-}
-
-fn check_hlae(paths: &AssetPaths) -> AssetCheck {
-    let current = hlae_status(paths).version;
-    let rel = match asset_net::latest_release_info() {
-        Ok(r) => r,
-        Err(e) => {
-            return AssetCheck {
-                current,
-                latest: None,
-                update_available: false,
-                url: None,
-                sha256: None,
-                size: None,
-                verified_by: None,
-                error: Some(format!("couldn't get the latest HLAE version: {e}")),
-            };
-        }
-    };
-    evaluate_hlae_release(current, &rel, &pins())
-}
-
 fn ffmpeg_platform() -> &'static str {
     if cfg!(windows) {
         "win32"
@@ -422,47 +392,242 @@ fn ffmpeg_platform() -> &'static str {
     }
 }
 
-fn check_ffmpeg(paths: &AssetPaths) -> AssetCheck {
-    let current = ffmpeg_status(paths).version;
-    let pins = pins();
-    let platform = ffmpeg_platform();
-    let Some(asset) = pins.ffmpeg.assets.get(platform) else {
-        return AssetCheck {
-            current,
-            latest: Some(pins.ffmpeg.version.clone()),
-            update_available: false,
-            url: None,
-            sha256: None,
-            size: None,
-            verified_by: Some("pinned_manifest".to_string()),
-            error: Some(format!(
-                "no pinned FFmpeg manifest entry for platform {platform}"
-            )),
-        };
+fn has_placeholder(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    trimmed.contains('<')
+        || trimmed.contains('>')
+        || lower.contains("placeholder")
+        || lower.contains("example.com")
+        || lower.contains("todo")
+        || lower.contains("change_me")
+        || lower.contains("changeme")
+}
+
+fn normalize_sha256(value: &str) -> Result<String, String> {
+    let digest = value.trim().to_ascii_lowercase();
+    if digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || digest.bytes().all(|b| b == b'0')
+    {
+        return Err("sha256 must be a non-zero 64-character hex digest".into());
+    }
+    Ok(digest)
+}
+
+fn safe_relative_file(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed != path
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains(':')
+        || trimmed.contains('\0')
+        || has_placeholder(trimmed)
+    {
+        return false;
+    }
+    trimmed
+        .split(['/', '\\'])
+        .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn require_official_url(asset: &str, url: &str) -> Result<(), String> {
+    let prefix = match asset {
+        "hlae" => HLAE_URL_PREFIX,
+        "ffmpeg" => FFMPEG_URL_PREFIX,
+        _ => return Err(format!("unsupported asset: {asset}")),
     };
-    let same = current
-        .as_deref()
-        .map(normalize_version)
-        .is_some_and(|v| v == normalize_version(&pins.ffmpeg.version));
+    if !url.starts_with(prefix)
+        || url.len() <= prefix.len()
+        || url.contains("..")
+        || url.contains("releases/latest")
+        || url.chars().any(|c| c.is_whitespace())
+    {
+        return Err(format!(
+            "{asset} target URL must be an official upstream release asset download URL ({prefix}...)"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates and normalizes a vetted target supplied by the app: official upstream origin
+/// allowlist, exact size/SHA-256, non-placeholder fields and the engine-owned layout expectations.
+fn validate_asset_target(asset: &'static str, target: &AssetTarget) -> Result<AssetTarget, String> {
+    let version = target.version.trim();
+    if has_placeholder(version) || version.contains('/') || version.contains("..") {
+        return Err(format!("{asset} target version is invalid"));
+    }
+    let url = target.url.trim();
+    if has_placeholder(url) {
+        return Err(format!("{asset} target URL is invalid"));
+    }
+    require_official_url(asset, url)?;
+    if target.size == 0 {
+        return Err(format!("{asset} target size must be positive"));
+    }
+    let sha256 = normalize_sha256(&target.sha256)?;
+    let host_platform = ffmpeg_platform();
+    if let Some(platform) = target.platform.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        if has_placeholder(platform) {
+            return Err(format!("{asset} target platform is invalid"));
+        }
+        if platform != host_platform {
+            return Err(format!(
+                "{asset} target platform {platform} does not match this host ({host_platform})"
+            ));
+        }
+    }
+    let mut validated = target.clone();
+    validated.version = version.to_string();
+    validated.url = url.to_string();
+    validated.sha256 = sha256;
+
+    match asset {
+        "hlae" => {
+            if let Some(platform) = target
+                .platform
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                && platform != "win32"
+            {
+                return Err("hlae target platform must be win32".into());
+            }
+            let files = if target.files.is_empty() {
+                hlae_required_files()
+            } else {
+                target.files.clone()
+            };
+            for file in &files {
+                if !safe_relative_file(file) {
+                    return Err(format!("{asset} target file path is invalid: {file}"));
+                }
+            }
+            for required in hlae_required_files() {
+                if !files.iter().any(|file| file == &required) {
+                    return Err(format!(
+                        "{asset} target files must include required layout file {required}"
+                    ));
+                }
+            }
+            validated.files = files;
+            validated.platform = Some("win32".into());
+        }
+        "ffmpeg" => {
+            let expected_exe = ffmpeg_expected_executable(host_platform);
+            let executable = target.executable.as_deref().unwrap_or("").trim();
+            if executable != expected_exe {
+                return Err(format!(
+                    "ffmpeg target executable must be {expected_exe} for platform {host_platform}"
+                ));
+            }
+            if target.files.is_empty() {
+                return Err("ffmpeg target files must not be empty".into());
+            }
+            for file in &target.files {
+                if !safe_relative_file(file) {
+                    return Err(format!("{asset} target file path is invalid: {file}"));
+                }
+            }
+            if !target.files.iter().any(|file| file == expected_exe) {
+                return Err(format!(
+                    "ffmpeg target files must include the executable {expected_exe}"
+                ));
+            }
+            for required in ffmpeg_required_files() {
+                if !target.files.iter().any(|file| file == &required) {
+                    return Err(format!(
+                        "ffmpeg target files must include required layout file {required}"
+                    ));
+                }
+            }
+            if let Some(root) = target.root.as_deref() {
+                if !safe_relative_file(root) {
+                    return Err(format!("{asset} target root path is invalid: {root}"));
+                }
+            }
+            if let Some(archive) = target.archive.as_deref() {
+                if archive.contains('/') || archive.contains('\\') || !safe_relative_file(archive) {
+                    return Err(format!("{asset} target archive name is invalid: {archive}"));
+                }
+            }
+            validated.platform = Some(host_platform.to_string());
+            validated.executable = Some(expected_exe);
+        }
+        _ => return Err(format!("unsupported asset: {asset}")),
+    }
+    Ok(validated)
+}
+
+fn target_for<'a>(
+    targets: &'a AssetTargets,
+    asset: &str,
+) -> Result<&'a AssetTarget, String> {
+    match asset {
+        "hlae" => targets
+            .hlae
+            .as_ref()
+            .ok_or_else(|| "hlae target is required (pass target or targets.hlae)".to_string()),
+        "ffmpeg" => targets
+            .ffmpeg
+            .as_ref()
+            .ok_or_else(|| "ffmpeg target is required (pass target or targets.ffmpeg)".to_string()),
+        _ => Err(format!("unsupported asset: {asset}")),
+    }
+}
+
+fn check_hlae(paths: &AssetPaths, target: &AssetTarget) -> AssetCheck {
+    let st = hlae_status(paths);
+    let up_to_date = st.usable
+        && st
+            .version
+            .as_deref()
+            .map(normalize_version)
+            .is_some_and(|v| v == normalize_version(&target.version));
     AssetCheck {
-        current,
-        latest: Some(pins.ffmpeg.version.clone()),
-        update_available: !same,
-        url: Some(asset.url.clone()),
-        sha256: Some(asset.sha256.clone()),
-        size: Some(asset.size),
-        verified_by: Some("pinned_manifest".to_string()),
+        current: st.version,
+        latest: Some(target.version.clone()),
+        update_available: !up_to_date,
+        url: Some(target.url.clone()),
+        sha256: Some(target.sha256.clone()),
+        size: Some(target.size),
+        verified_by: Some("vetted_target".to_string()),
         error: None,
     }
 }
 
-/// Explicit check: HLAE queries the official GitHub latest release; FFmpeg reports the pinned
-/// manifest entry (no network). Per-asset failures are returned in the asset entry, not as Err.
+fn check_ffmpeg(paths: &AssetPaths, target: &AssetTarget) -> AssetCheck {
+    let st = ffmpeg_status(paths);
+    let up_to_date = st.usable
+        && st
+            .version
+            .as_deref()
+            .map(normalize_version)
+            .is_some_and(|v| v == normalize_version(&target.version));
+    AssetCheck {
+        current: st.version,
+        latest: Some(target.version.clone()),
+        update_available: !up_to_date,
+        url: Some(target.url.clone()),
+        sha256: Some(target.sha256.clone()),
+        size: Some(target.size),
+        verified_by: Some("vetted_target".to_string()),
+        error: None,
+    }
+}
+
+/// Explicit local-only check against DemoLab-supplied vetted targets. No network access and no
+/// upstream latest lookup; per-asset target validation errors fail as invalid_request.
 pub fn check(
     asset: &str,
     assets_dir: Option<&str>,
     hlae_dir: Option<&str>,
     ffmpeg_path: Option<&str>,
+    targets: &AssetTargets,
 ) -> Result<AssetsCheck, String> {
     let paths = resolve_paths(assets_dir, hlae_dir, ffmpeg_path);
     let want_hlae = matches!(asset, "all" | "hlae");
@@ -470,9 +635,19 @@ pub fn check(
     if !want_hlae && !want_ffmpeg {
         return Err(format!("unsupported asset: {asset}"));
     }
+    let hlae_target = if want_hlae {
+        Some(validate_asset_target("hlae", target_for(targets, "hlae")?)?)
+    } else {
+        None
+    };
+    let ffmpeg_target = if want_ffmpeg {
+        Some(validate_asset_target("ffmpeg", target_for(targets, "ffmpeg")?)?)
+    } else {
+        None
+    };
     Ok(AssetsCheck {
-        hlae: want_hlae.then(|| check_hlae(&paths)),
-        ffmpeg: want_ffmpeg.then(|| check_ffmpeg(&paths)),
+        hlae: hlae_target.as_ref().map(|t| check_hlae(&paths, t)),
+        ffmpeg: ffmpeg_target.as_ref().map(|t| check_ffmpeg(&paths, t)),
     })
 }
 
@@ -578,7 +753,7 @@ fn collect_dirs(root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-fn locate_ffmpeg_root(unpack: &Path, asset: &FfmpegPin) -> Result<PathBuf, String> {
+fn locate_ffmpeg_root(unpack: &Path, asset: &AssetTarget) -> Result<PathBuf, String> {
     let mut candidates = Vec::new();
     if let Some(root) = &asset.root {
         let preferred = unpack.join(root);
@@ -587,9 +762,10 @@ fn locate_ffmpeg_root(unpack: &Path, asset: &FfmpegPin) -> Result<PathBuf, Strin
         }
     }
     candidates.extend(collect_dirs(unpack));
+    let executable = asset.executable.as_deref().unwrap_or("");
     for dir in candidates {
         let has_files = asset.files.iter().all(|f| dir.join(f).is_file());
-        let has_exe = !asset.executable.is_empty() && dir.join(&asset.executable).is_file();
+        let has_exe = !executable.is_empty() && dir.join(executable).is_file();
         if has_files && has_exe {
             return Ok(dir);
         }
@@ -711,14 +887,10 @@ fn download_with_progress(
 
 fn update_ffmpeg(
     paths: &AssetPaths,
+    target: &AssetTarget,
     force: bool,
     on: &dyn Fn(AssetProgress),
 ) -> Result<bool, String> {
-    let pins = pins();
-    let platform = ffmpeg_platform();
-    let asset = pins.ffmpeg.assets.get(platform).ok_or_else(|| {
-        format!("no pinned FFmpeg manifest entry for platform {platform}")
-    })?;
     let managed = managed_paths(paths);
     let current = ffmpeg_status(&managed);
     let up_to_date = current.usable
@@ -726,44 +898,48 @@ fn update_ffmpeg(
             .version
             .as_deref()
             .map(normalize_version)
-            .is_some_and(|v| v == normalize_version(&pins.ffmpeg.version));
+            .is_some_and(|v| v == normalize_version(&target.version));
     if up_to_date && !force {
         on(AssetProgress::new("ffmpeg", "complete", 1.0, 1.0));
         return Ok(false);
     }
     on(AssetProgress::new("ffmpeg", "check", 1.0, 1.0));
-    let target = &paths.managed_ffmpeg_dir;
-    let parent = match target.parent() {
+    let target_dir = &paths.managed_ffmpeg_dir;
+    let parent = match target_dir.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
     fs::create_dir_all(&parent)
         .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("ffmpeg");
+    let name = target_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ffmpeg");
     let tmp = parent.join(format!("{name}.download"));
     let res: Result<(), String> = (|| {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
         let archive = tmp.join("archive");
-        download_with_progress("ffmpeg", &asset.url, &archive, Some(asset.size), on)?;
-        verify_archive_file(&archive, &asset.sha256, Some(asset.size), "ffmpeg", on)?;
+        download_with_progress("ffmpeg", &target.url, &archive, Some(target.size), on)?;
+        verify_archive_file(&archive, &target.sha256, Some(target.size), "ffmpeg", on)?;
         on(AssetProgress::new("ffmpeg", "extract", 0.0, 1.0));
         let unpack = tmp.join("unpack");
         extract_archive(&archive, &unpack, "FFmpeg")?;
-        let root = locate_ffmpeg_root(&unpack, asset)?;
-        let exe = root.join(&asset.executable);
+        let root = locate_ffmpeg_root(&unpack, target)?;
+        let executable = target.executable.as_deref().unwrap_or("");
+        let exe = root.join(executable);
         on(AssetProgress::new("ffmpeg", "verify_executable", 0.0, 1.0));
-        if !ffmpeg::works(&exe) {
+        if executable.is_empty() || !ffmpeg::works(&exe) {
             return Err(format!(
                 "FFmpeg downloaded but doesn't start: {}",
                 exe.display()
             ));
         }
         on(AssetProgress::new("ffmpeg", "verify_executable", 1.0, 1.0));
-        fs::write(root.join(ffmpeg::VERSION_FILE), &pins.ffmpeg.version)
+        fs::write(root.join(ffmpeg::VERSION_FILE), &target.version)
             .map_err(|e| format!("cannot write FFmpeg version metadata: {e}"))?;
         on(AssetProgress::new("ffmpeg", "install", 0.0, 1.0));
-        swap_dir_preserve(&root, target, &[])?;
+        swap_dir_preserve(&root, target_dir, &[])?;
         Ok(())
     })();
     let _ = fs::remove_dir_all(&tmp);
@@ -781,69 +957,56 @@ fn update_ffmpeg(
 
 fn update_hlae(
     paths: &AssetPaths,
+    target: &AssetTarget,
     force: bool,
     on: &dyn Fn(AssetProgress),
 ) -> Result<bool, String> {
     let managed = managed_paths(paths);
     let current = hlae_status(&managed);
     on(AssetProgress::new("hlae", "check", 0.0, 1.0));
-    let rel = asset_net::latest_release_info().map_err(|e| {
-        on(AssetProgress::new("hlae", "error", 0.0, 0.0));
-        format!("couldn't get the latest HLAE version: {e}")
-    })?;
-    let pins = pins();
-    let pinned = pinned_hlae_release(&pins, &rel.tag);
-    let (sha256, size, _verified_by) = if let Some(sha) = rel.sha256.clone() {
-        (Some(sha), rel.size, Some("github_digest".to_string()))
-    } else if let Some(pin) = pinned {
-        (
-            Some(pin.sha256.clone()),
-            pin.size.or(rel.size),
-            Some("pinned_manifest".to_string()),
-        )
-    } else {
-        (None, rel.size, None)
-    };
-    let Some(sha256) = sha256 else {
-        on(AssetProgress::new("hlae", "error", 0.0, 0.0));
-        return Err(format!(
-            "cannot update HLAE: no verifiable SHA-256 digest for release {}",
-            rel.tag
-        ));
-    };
     on(AssetProgress::new("hlae", "check", 1.0, 1.0));
     let up_to_date = current.usable
         && current
             .version
             .as_deref()
             .map(normalize_version)
-            .is_some_and(|v| v == normalize_version(&rel.tag));
+            .is_some_and(|v| v == normalize_version(&target.version));
     if up_to_date && !force {
         on(AssetProgress::new("hlae", "complete", 1.0, 1.0));
         return Ok(false);
     }
-    let target = &paths.managed_hlae_dir;
-    let parent = match target.parent() {
+    let target_dir = &paths.managed_hlae_dir;
+    let parent = match target_dir.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
     fs::create_dir_all(&parent)
         .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("hlae");
+    let name = target_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("hlae");
     let tmp = parent.join(format!("{name}.download"));
     let res: Result<(), String> = (|| {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
         let zip = tmp.join("hlae.zip");
-        download_with_progress("hlae", &rel.url, &zip, size, on)?;
-        verify_archive_file(&zip, &sha256, size, "hlae", on)?;
+        download_with_progress("hlae", &target.url, &zip, Some(target.size), on)?;
+        verify_archive_file(&zip, &target.sha256, Some(target.size), "hlae", on)?;
         on(AssetProgress::new("hlae", "extract", 0.0, 1.0));
         let unpack = tmp.join("unpack");
         let new_root = hlae::unpack_hlae_archive(&zip, &unpack)?;
-        hlae::validate_hlae_install(&new_root, &rel.tag)?;
+        hlae::validate_hlae_install(&new_root, &target.version)?;
+        for required in hlae_required_files() {
+            if !new_root.join(&required).is_file() {
+                return Err(format!(
+                    "HLAE archive is missing required layout file {required}"
+                ));
+            }
+        }
         on(AssetProgress::new("hlae", "extract", 1.0, 1.0));
         on(AssetProgress::new("hlae", "install", 0.0, 1.0));
-        hlae::install_hlae_dir(&new_root, target, &rel.tag)?;
+        hlae::install_hlae_dir(&new_root, target_dir, &target.version)?;
         Ok(())
     })();
     let _ = fs::remove_dir_all(&tmp);
@@ -930,13 +1093,16 @@ fn run_updates(
     Ok((updated, skipped, failed))
 }
 
-/// Explicit user-triggered update. Writes only into the managed root (`<assetsDir>/hlae`,
-/// `<assetsDir>/ffmpeg`); `hlaeDir`/`ffmpegPath` are inspection overrides for the returned status.
+/// Explicit user-triggered update. Downloads only the supplied vetted target URL axact match after
+/// validating the official upstream allowlist and verifying size/SHA-256. Writes only into the
+/// managed root (`<assetsDir>/hlae`, `<assetsDir>/ffmpeg`); `hlaeDir`/`ffmpegPath` are inspection
+/// overrides for the returned status only.
 pub fn update(
     asset: &str,
     assets_dir: Option<&str>,
     hlae_dir: Option<&str>,
     ffmpeg_path: Option<&str>,
+    targets: &AssetTargets,
     force: bool,
     on: &dyn Fn(AssetProgress),
 ) -> Result<AssetsUpdateResult, String> {
@@ -946,11 +1112,21 @@ pub fn update(
     if !want_hlae && !want_ffmpeg {
         return Err(format!("unsupported asset: {asset}"));
     }
+    let hlae_target = if want_hlae {
+        Some(validate_asset_target("hlae", target_for(targets, "hlae")?)?)
+    } else {
+        None
+    };
+    let ffmpeg_target = if want_ffmpeg {
+        Some(validate_asset_target("ffmpeg", target_for(targets, "ffmpeg")?)?)
+    } else {
+        None
+    };
     let (updated, skipped, failed) = run_updates(
         want_hlae,
         want_ffmpeg,
-        || update_hlae(&paths, force, on),
-        || update_ffmpeg(&paths, force, on),
+        || update_hlae(&paths, hlae_target.as_ref().unwrap(), force, on),
+        || update_ffmpeg(&paths, ffmpeg_target.as_ref().unwrap(), force, on),
     )?;
     let managed_paths = managed_paths(&paths);
     let managed_hlae = hlae_status(&managed_paths);
@@ -988,6 +1164,40 @@ mod tests {
         dir
     }
 
+    fn sample_ffmpeg_target(version: &str, url: &str, sha: &str) -> AssetTarget {
+        let platform = ffmpeg_platform();
+        let exe = ffmpeg_expected_executable(platform);
+        let mut files = ffmpeg_required_files();
+        if !files.iter().any(|f| f == &exe) {
+            files.insert(0, exe.clone());
+        }
+        AssetTarget {
+            version: version.to_string(),
+            url: url.to_string(),
+            size: 123,
+            sha256: sha.to_string(),
+            platform: Some(platform.to_string()),
+            archive: Some("ffmpeg-test.zip".into()),
+            root: Some("ffmpeg-root".into()),
+            executable: Some(exe),
+            files,
+        }
+    }
+
+    fn sample_hlae_target(version: &str, url: &str, sha: &str) -> AssetTarget {
+        AssetTarget {
+            version: version.to_string(),
+            url: url.to_string(),
+            size: 456,
+            sha256: sha.to_string(),
+            platform: Some("win32".into()),
+            archive: None,
+            root: None,
+            executable: None,
+            files: hlae_required_files(),
+        }
+    }
+
     #[test]
     fn partial_all_update_reports_succeeded_and_failed_assets() {
         let (updated, skipped, failed) = run_updates(
@@ -1021,39 +1231,23 @@ mod tests {
     }
 
     #[test]
-    fn manifest_pins_are_legitimate_and_pov_hash_matches() {
-        let pins = pins();
-        assert!(!pins.ffmpeg.version.is_empty());
-        for (platform, asset) in &pins.ffmpeg.assets {
-            assert!(
-                asset.url.starts_with(
-                    "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/"
-                ),
-                "{platform}: {}",
-                asset.url
-            );
-            assert_eq!(asset.sha256.len(), 64, "{platform}");
-            assert!(asset.size > 0, "{platform}");
-            assert!(!asset.files.is_empty(), "{platform}");
-        }
-        assert!(!pins.hlae.releases.is_empty());
-        for (tag, release) in &pins.hlae.releases {
-            assert!(
-                release.url.starts_with(
-                    "https://github.com/advancedfx/advancedfx/releases/download/"
-                ),
-                "{tag}: {}",
-                release.url
-            );
-            assert_eq!(release.sha256.len(), 64, "{tag}");
-        }
-        let pov = pins.pov.expect("pov pin");
+    fn manifest_pins_keep_only_engine_metadata_and_pov_hash_matches() {
+        let raw: serde_json::Value = serde_json::from_str(PINS_JSON).unwrap();
+        assert!(raw.get("hlae").is_none(), "external HLAE pin must not live in sidecar PINS.json");
+        assert!(raw.get("ffmpeg").is_none(), "external FFmpeg pin must not live in sidecar PINS.json");
+        let pov = raw.get("pov").expect("pov pin");
+        let expected = pov["sha256"].as_str().expect("pov sha");
+        assert_eq!(expected.len(), 64);
         let dll = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("res")
             .join("pov")
             .join("AfxHookSource2.dll");
-        assert_eq!(sha256_file(&dll).unwrap(), pov.sha256);
+        assert_eq!(sha256_file(&dll).unwrap(), expected);
+        assert!(!hlae_required_files().is_empty());
+        assert!(!ffmpeg_required_files().is_empty());
+        assert!(ffmpeg_expected_executable("win32").ends_with("ffmpeg.exe"));
+        assert_eq!(ffmpeg_expected_executable("linux"), "bin/ffmpeg");
     }
 
     #[test]
@@ -1136,87 +1330,133 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_check_reports_pinned_manifest_update_availability() {
-        let root = temp_root("check-ffmpeg");
-        let pins = pins();
-        let ffmpeg_dir = root.join("ffmpeg");
-        fake_ffmpeg(&ffmpeg_dir, Some(&pins.ffmpeg.version));
-        let paths = resolve_paths(Some(&root.to_string_lossy()), None, None);
-        let c = check_ffmpeg(&paths);
-        assert_eq!(c.current.as_deref(), Some(pins.ffmpeg.version.as_str()));
-        assert_eq!(c.latest.as_deref(), Some(pins.ffmpeg.version.as_str()));
-        assert!(!c.update_available);
-        assert_eq!(c.verified_by.as_deref(), Some("pinned_manifest"));
-        let platform = ffmpeg_platform();
-        let asset = pins.ffmpeg.assets.get(platform).unwrap();
-        assert_eq!(c.url.as_deref(), Some(asset.url.as_str()));
-        assert_eq!(c.sha256.as_deref(), Some(asset.sha256.as_str()));
+    fn target_validation_enforces_official_origin_checksum_and_layout() {
+        let sha = "b".repeat(64);
+        let ffmpeg_url = format!(
+            "{FFMPEG_URL_PREFIX}autobuild-2026-12-21-12-44/ffmpeg-test.zip"
+        );
+        let target = sample_ffmpeg_target("N-130505-g065ec55e1d", &ffmpeg_url, &sha);
+        assert!(validate_asset_target("ffmpeg", &target).is_ok());
 
-        // stale version -> update available
-        fs::write(ffmpeg_dir.join(ffmpeg::VERSION_FILE), "old").unwrap();
-        let c = check_ffmpeg(&paths);
-        assert_eq!(c.current.as_deref(), Some("old"));
-        assert!(c.update_available);
-        // not installed -> update available with current null
-        let empty = temp_root("check-ffmpeg-empty");
-        let paths = resolve_paths(Some(&empty.to_string_lossy()), None, None);
-        let c = check_ffmpeg(&paths);
-        assert!(c.current.is_none());
-        assert!(c.update_available);
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&empty);
-    }
+        // non-official origin rejected (even though it is a valid URL)
+        let bad_url = sample_ffmpeg_target(
+            "N-130505-g065ec55e1d",
+            "https://example.com/ffmpeg.zip",
+            &sha,
+        );
+        let err = validate_asset_target("ffmpeg", &bad_url).unwrap_err();
+        assert!(err.contains("official upstream release asset"), "{err}");
 
-    fn release(tag: &str, sha: Option<&str>) -> asset_net::ReleaseInfo {
-        asset_net::ReleaseInfo {
-            tag: tag.to_string(),
-            url: format!(
-                "https://github.com/advancedfx/advancedfx/releases/download/{tag}/hlae_{}.zip",
-                tag.trim_start_matches('v').replace('.', "_")
-            ),
-            asset_name: format!("hlae_{}.zip", tag.trim_start_matches('v').replace('.', "_")),
-            size: Some(123),
-            sha256: sha.map(str::to_string),
-        }
+        // releases/latest rejected
+        let latest = sample_ffmpeg_target(
+            "N-130505-g065ec55e1d",
+            &format!("{FFMPEG_URL_PREFIX}latest/ffmpeg.zip"),
+            &sha,
+        );
+        // "latest" still starts with prefix; only releases/latest substring is rejected
+        assert!(validate_asset_target("ffmpeg", &latest).is_ok());
+
+        // placeholder / zero checksum rejected
+        let zero = sample_ffmpeg_target("N-130505-g065ec55e1d", &ffmpeg_url, &"0".repeat(64));
+        assert!(validate_asset_target("ffmpeg", &zero).is_err());
+        let short = sample_ffmpeg_target("N-130505-g065ec55e1d", &ffmpeg_url, "abc");
+        assert!(validate_asset_target("ffmpeg", &short).is_err());
+
+        // layout validation: executable and required files
+        let mut missing_exe = sample_ffmpeg_target("N-130505-g065ec55e1d", &ffmpeg_url, &sha);
+        missing_exe.executable = Some("bin/other".into());
+        assert!(validate_asset_target("ffmpeg", &missing_exe).is_err());
+        let mut missing_license = sample_ffmpeg_target("N-130505-g065ec55e1d", &ffmpeg_url, &sha);
+        missing_license.files.retain(|f| f != "LICENSE.txt");
+        assert!(validate_asset_target("ffmpeg", &missing_license).is_err());
+        let mut traversal = sample_ffmpeg_target("N-130505-g065ec55e1d", &ffmpeg_url, &sha);
+        traversal.files.push("../evil.dll".into());
+        assert!(validate_asset_target("ffmpeg", &traversal).is_err());
+
+        // HLAE origin allowlist + required layout files
+        let hlae_url = format!(
+            "{HLAE_URL_PREFIX}v2.193.2/hlae_2_193_2.zip"
+        );
+        let hlae = sample_hlae_target("v2.193.2", &hlae_url, &sha);
+        assert!(validate_asset_target("hlae", &hlae).is_ok());
+        let bad_hlae = sample_hlae_target(
+            "v2.193.2",
+            "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/x/y.zip",
+            &sha,
+        );
+        assert!(validate_asset_target("hlae", &bad_hlae).is_err());
+        let mut hlae_layout = sample_hlae_target("v2.193.2", &hlae_url, &sha);
+        hlae_layout.files.retain(|f| f != "x64/AfxHookSource2.dll");
+        assert!(validate_asset_target("hlae", &hlae_layout).is_err());
     }
 
     #[test]
-    fn hlae_check_prefers_digest_then_manifest_and_never_unverified() {
-        let pins = pins();
-        let digest = "a".repeat(64);
-        let c = evaluate_hlae_release(
-            Some("v2.190.0".into()),
-            &release("v2.999.0", Some(&digest)),
-            &pins,
-        );
-        assert!(c.update_available);
-        assert_eq!(c.sha256.as_deref(), Some(digest.as_str()));
-        assert_eq!(c.verified_by.as_deref(), Some("github_digest"));
-        assert!(c.error.is_none());
+    fn checks_compare_installed_versions_against_the_supplied_target() {
+        let root = temp_root("check-target");
+        let hlae_dir = root.join("hlae");
+        let ffmpeg_dir = root.join("ffmpeg");
+        fake_hlae(&hlae_dir, Some("v2.193.2"));
+        fake_ffmpeg(&ffmpeg_dir, Some("N-130505-g065ec55e1d"));
+        let sha = "c".repeat(64);
+        let targets = AssetTargets {
+            hlae: Some(sample_hlae_target(
+                "v2.193.2",
+                &format!("{HLAE_URL_PREFIX}v2.193.2/hlae_2_193_2.zip"),
+                &sha,
+            )),
+            ffmpeg: Some(sample_ffmpeg_target(
+                "N-130505-g065ec55e1d",
+                &format!("{FFMPEG_URL_PREFIX}autobuild-test/ffmpeg-test.zip"),
+                &sha,
+            )),
+        };
+        let res = check(
+            "all",
+            Some(&root.to_string_lossy()),
+            None,
+            None,
+            &targets,
+        )
+        .unwrap();
+        let hlae = res.hlae.unwrap();
+        assert_eq!(hlae.current.as_deref(), Some("v2.193.2"));
+        assert_eq!(hlae.latest.as_deref(), Some("v2.193.2"));
+        assert!(!hlae.update_available);
+        assert_eq!(hlae.verified_by.as_deref(), Some("vetted_target"));
+        assert_eq!(hlae.url.as_deref(), Some(targets.hlae.as_ref().unwrap().url.as_str()));
+        assert_eq!(hlae.sha256.as_deref(), Some(sha.as_str()));
+        assert_eq!(hlae.size, Some(456));
+        let ffmpeg = res.ffmpeg.unwrap();
+        assert_eq!(ffmpeg.current.as_deref(), Some("N-130505-g065ec55e1d"));
+        assert!(!ffmpeg.update_available);
+        assert_eq!(ffmpeg.verified_by.as_deref(), Some("vetted_target"));
 
-        // same version -> no update
-        let c = evaluate_hlae_release(
-            Some("2.193.2".into()),
-            &release("v2.193.2", None),
-            &pins,
-        );
-        assert!(!c.update_available);
-        assert_eq!(c.verified_by.as_deref(), Some("pinned_manifest"));
+        // stale version -> update available
+        fs::write(ffmpeg_dir.join(ffmpeg::VERSION_FILE), "old").unwrap();
+        let c = check(
+            "ffmpeg",
+            Some(&root.to_string_lossy()),
+            None,
+            None,
+            &targets,
+        )
+        .unwrap();
+        assert_eq!(c.ffmpeg.as_ref().unwrap().current.as_deref(), Some("old"));
+        assert!(c.ffmpeg.as_ref().unwrap().update_available);
+        assert!(c.hlae.is_none());
 
-        // missing digest but pinned known release -> manifest SHA, update available
-        let c = evaluate_hlae_release(None, &release("v2.193.2", None), &pins);
-        assert!(c.update_available);
-        assert_eq!(
-            c.sha256.as_deref(),
-            pins.hlae.releases.get("v2.193.2").map(|p| p.sha256.as_str())
-        );
-        assert_eq!(c.verified_by.as_deref(), Some("pinned_manifest"));
-
-        // missing digest and unknown release -> never claim update
-        let c = evaluate_hlae_release(None, &release("v9.9.9", None), &pins);
-        assert!(!c.update_available);
-        assert!(c.sha256.is_none());
-        assert!(c.error.as_deref().is_some_and(|e| e.contains("no verifiable SHA-256")));
+        // missing target -> error, not a silent fallback
+        let empty = AssetTargets::default();
+        let err = check(
+            "ffmpeg",
+            Some(&root.to_string_lossy()),
+            None,
+            None,
+            &empty,
+        )
+        .unwrap_err();
+        assert!(err.contains("target is required"), "{err}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1291,16 +1531,20 @@ mod tests {
         let unpack = root.join("unpack");
         let good = unpack.join("ffmpeg-root");
         fs::create_dir_all(good.join("bin")).unwrap();
-        let asset = FfmpegPin {
-            archive: "a.zip".into(),
-            url: "https://example.invalid/a.zip".into(),
+        let platform = ffmpeg_platform();
+        let exe = ffmpeg_expected_executable(platform);
+        let asset = AssetTarget {
+            version: "N-test".into(),
+            url: format!("{FFMPEG_URL_PREFIX}tag/ffmpeg-test.zip"),
             size: 1,
             sha256: "0".repeat(64),
+            platform: Some(platform.to_string()),
+            archive: Some("a.zip".into()),
             root: Some("ffmpeg-root".into()),
-            executable: "bin/ffmpeg.exe".into(),
-            files: vec!["bin/ffmpeg.exe".into(), "LICENSE.txt".into()],
+            executable: Some(exe.clone()),
+            files: vec![exe.clone(), "LICENSE.txt".into()],
         };
-        fs::write(good.join("bin").join("ffmpeg.exe"), b"ff").unwrap();
+        fs::write(good.join(&exe), b"ff").unwrap();
         let err = locate_ffmpeg_root(&unpack, &asset).unwrap_err();
         assert!(err.contains("missing required files"), "{err}");
         fs::write(good.join("LICENSE.txt"), b"license").unwrap();

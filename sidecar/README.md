@@ -58,15 +58,49 @@ the only sidecar network path.
 
 ## Explicit asset management (`assets.*`, Slice 5)
 
-FragLight owns pulling/updating recording binaries because it owns recording; DemoLab owns
-verification/status UI and keeps its pinned bundled binaries as an offline baseline. The sidecar
-exposes three protocol methods (feature flag `assets` in `hello.features`):
+FragLight owns the verified download/extract/install mechanics because it owns recording; **DemoLab
+is the single vetting authority**. DemoLab publishes the vetted external pins in
+`vendor/recording-assets/PIN.json` and sends the exact `target`/`targets` with each explicit
+`assets.check`/`assets.update` request. The sidecar has no floating upstream pin and never queries
+GitHub/upstream "latest": `assets.check` compares the installed copy against the supplied target
+locally (no network), and `assets.update` downloads only the supplied exact target URL after
+validating the official upstream allowlist, size and SHA-256. `assets/PINS.json` keeps only
+engine-owned metadata (patched `pov.sha256`, required layout/file expectations) — no external
+version/URL pins.
+
+The sidecar exposes three protocol methods (feature flag `assets` in `hello.features`):
 
 | Method | Network | Params | Result |
 | --- | --- | --- | --- |
 | `assets.status` | never (local-only) | `{ assetsDir?, hlaeDir?, ffmpegPath? }` | structured status |
-| `assets.check` | HLAE only (GitHub latest release); FFmpeg is local pinned manifest | `{ asset?: "hlae"\|"ffmpeg"\|"all", assetsDir?, hlaeDir?, ffmpegPath? }` | per-asset `current/latest/updateAvailable/url/sha256?...` |
-| `assets.update` | yes (explicit user action) | `{ asset?: "hlae"\|"ffmpeg"\|"all", assetsDir?, hlaeDir?, ffmpegPath?, force? }` | final status + `updated`/`skipped`/`managed` |
+| `assets.check` | never (local-only) | `{ asset?: "hlae"\|"ffmpeg"\|"all", target?, targets?, assetsDir?, hlaeDir?, ffmpegPath? }` | per-asset `current/latest/updateAvailable/url/sha256/size/verifiedBy/error` |
+| `assets.update` | yes (explicit user action) | `{ asset?: "hlae"\|"ffmpeg"\|"all", target?, targets?, assetsDir?, hlaeDir?, ffmpegPath?, force? }` | final status + `updated`/`skipped`/`failed`/`managed` |
+
+**Target contract (strict curated):** `target` is one asset's vetted target (required for
+`asset: "hlae"` / `"ffmpeg"`); `targets` is `{ hlae?, ffmpeg? }` (required with both entries for
+`asset: "all"`, and may also address a single asset by key). Missing/malformed targets or a target
+for the wrong asset fail as `invalid_request` — there is no built-in/floating fallback. Each target
+carries:
+
+```json
+{
+  "version": "v2.193.2",
+  "url": "https://github.com/advancedfx/advancedfx/releases/download/v2.193.2/hlae_2_193_2.zip",
+  "size": 9137061,
+  "sha256": "44eec643c4abbe2965b17a0b5e0a9afce5cb77f437b1907a5dd359c021e0dd86",
+  "platform": "win32",
+  "files": ["HLAE.exe", "x64/AfxHookSource2.dll"]
+}
+```
+
+FFmpeg targets also carry the FFmpeg-Builds archive/layout metadata: `archive`, `root`, `executable`
+(`bin/ffmpeg.exe` for win32, `bin/ffmpeg` for linux) and `files` (must include the executable,
+`LICENSE.txt` and the full required file list). The sidecar rejects non-official origins, sizes <= 0,
+placeholder/invalid SHA-256 (must be 64 non-zero lowercase/uppercase hex normalized), platform
+mismatches, unsafe/absolute/`..` paths and missing required layout files. Official prefixes:
+HLAE `https://github.com/advancedfx/advancedfx/releases/download/`; FFmpeg
+`https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/`. `releases/latest` and arbitrary
+URLs are rejected.
 
 Managed directories: `assetsDir` (if given) is the managed root, else the default
 `%LOCALAPPDATA%/clipforge` (or `std::env::temp_dir()/clipforge` when `LOCALAPPDATA` is unavailable).
@@ -76,12 +110,12 @@ Managed layout:
   (version tag written on install/update); managed HLAE also keeps `ffmpeg/bin` and
   `ffmpeg/ffmpeg.ini` when present (preserved across HLAE updates).
 - `<root>/ffmpeg` — upstream FFmpeg-Builds layout: `bin/ffmpeg.exe` + DLLs + `LICENSE.txt`
-  (Linux manifest asset: `bin/ffmpeg`), plus `clipforge_version.txt` with the pinned manifest
-  version. Legacy flattened `<root>/ffmpeg/ffmpeg.exe` is still detected when inspecting status.
+  (Linux manifest asset: `bin/ffmpeg`), plus `clipforge_version.txt` with the target version.
+  Legacy flattened `<root>/ffmpeg/ffmpeg.exe` is still detected when inspecting status.
 
 `hlaeDir` / `ffmpegPath` are **inspection overrides** for status/check (and carried into the
 returned status of update); `assets.update` always installs into the managed root
-(`<assetsDir>/hlae`, `<assetsDir>/ffmpeg`) so it never overwrites bundled/custom files.
+(`<assetsDir>/hlae`, `<assetsDir>/ffmpeg`).
 
 Status shape (`assets.status`):
 
@@ -129,20 +163,12 @@ Check shape (`assets.check`): `{ "hlae": { ... }, "ffmpeg": { ... } }` for `all`
 requested key for a single asset. Each entry has `{ current, latest, updateAvailable, url,
 sha256?, size?, verifiedBy?, error? }`.
 
-- **HLAE:** queries the official `advancedfx/advancedfx` latest release (GitHub API, with the
-  releases/latest redirect fallback). The checksum comes from the GitHub asset `digest`
-  (`sha256:...`) when present; otherwise from the pinned `assets/PINS.json` entry for that release.
-  Without a verifiable checksum `updateAvailable` is always `false` and an `error` explains why.
-  Network failure returns `{ current, latest: null, updateAvailable: false, url: null, error }`
-  without crashing or claiming an update.
-- **FFmpeg:** compares local version metadata with the pinned manifest in `assets/PINS.json`
-  (FFmpeg-Builds exact release, URL, size, SHA-256); no network and no unverified `latest` URL.
-- **Upstream sources:** HLAE from `https://github.com/advancedfx/advancedfx/releases`;
-  FFmpeg from the exact pinned FFmpeg-Builds release in `assets/PINS.json`
-  (`https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-21-12-44`,
-  `N-130505-g065ec55e1d`, win64 gpl-shared zip / linux64 gpl tar.xz with exact size + SHA-256).
-  Updating FFmpeg on Windows uses a fixed pinned archive; to move to a newer build, bump
-  `assets/PINS.json` deliberately.
+- **Local-only comparison:** `latest` is the supplied target `version`; `updateAvailable` is true
+  when the managed/install copy is missing/unusable or its version metadata differs from the
+  target version (normalized for a `v` prefix/case); `url`/`sha256`/`size` echo the target; and
+  `verifiedBy` is `"vetted_target"`. No GitHub/upstream latest lookup, no network, no floating URL.
+  Target validation failures return `invalid_request`; a comparison entry would surface a local
+  error in `error` instead of failing the other asset.
 
 Update behavior (`assets.update`):
 
@@ -154,19 +180,20 @@ Update behavior (`assets.update`):
   download/extract runs). `shutdown` or closing stdin ends the process and aborts an in-flight
   update (partial `<dir>.download` temp folders are cleaned at the start of the next update). The
   update response is emitted by the worker when finished (logged/progress events may precede it).
-  Network requests have bounded timeouts (10 s HLAE release lookup; 15 s connect / 60 s body read
-  stall / 900 s global for downloads).
-- Downloads only from the verified upstream URL into a temporary sibling folder, checks exact
-  archive size and SHA-256 before unpacking (mismatch deletes the temp copy and fails), unpacks,
-  validates required files (`HLAE.exe` + `x64/AfxHookSource2.dll`, optional changelog tag match;
-  FFmpeg required file list and `ffmpeg -version` works), writes `clipforge_version.txt`, then
-  atomically swaps directories (`<dir>.old` backup, old copy restored on failure).
+  Downloads use bounded timeouts (15 s connect / 60 s body read stall / 900 s global).
+- Downloads only from the validated official target URL into a temporary sibling folder, checks
+  exact archive size and SHA-256 before unpacking (mismatch deletes the temp copy and fails),
+  unpacks, validates required files/executable (`HLAE.exe` + `x64/AfxHookSource2.dll`, optional
+  changelog tag match against `target.version`; FFmpeg required file list from the target and
+  `ffmpeg -version` works), writes `clipforge_version.txt` with `target.version`, then atomically
+  swaps directories (`<dir>.old` backup, old copy restored on failure).
 - HLAE update preserves the old copy's `ffmpeg/bin` and `ffmpeg/ffmpeg.ini`; FFmpeg lives in its
   own managed directory, so updating HLAE never drops managed FFmpeg. If HLAE is busy/locked (CS2
-  running), the old copy stays untouched and the error says to close CS2. The FFmpeg update path
-  is pinned to `assets/PINS.json`; updating to a newer FFmpeg build means bumping the manifest in
-  a FragLight release. A CS2 update breaking HLAE is fixed by running `assets.update` for `hlae`
-  to pull the latest official release once it has a verifiable digest.
+  running), the old copy stays untouched and the error says to close CS2. Updating to a newer
+  HLAE/FFmpeg build is done by DemoLab bumping `vendor/recording-assets/PIN.json` and shipping a
+  new app release; the sidecar never pulls upstream latest on its own. A CS2 update breaking HLAE
+  is fixed by the maintainer bumping the DemoLab manifest and the friend clicking Update in
+  DemoLab.
 - Up-to-date assets are skipped unless `force: true`; the result is the final status plus
   `updated: ["hlae"|"ffmpeg"]`, `skipped: [...]`, optional `failed: [{ asset, error }]` and a
   `managed` summary of the managed paths. A single-asset failure or an `"all"` update where nothing
@@ -194,8 +221,8 @@ Requests:
 {"id":2,"method":"record.start","params":{ "...RecordingRequest..." }}
 {"id":3,"method":"record.cancel","params":{"runId":"r1"}}
 {"id":4,"method":"assets.status","params":{"assetsDir":"..."}}
-{"id":5,"method":"assets.check","params":{"asset":"all"}}
-{"id":6,"method":"assets.update","params":{"asset":"hlae"}}
+{"id":5,"method":"assets.check","params":{"asset":"all","targets":{"hlae":{"version":"v2.193.2","url":"...","size":9137061,"sha256":"..."},"ffmpeg":{"version":"N-130505-g065ec55e1d","url":"...","size":92959975,"sha256":"..."}}}}
+{"id":6,"method":"assets.update","params":{"asset":"hlae","target":{"version":"v2.193.2","url":"...","size":9137061,"sha256":"..."}}}
 {"id":7,"method":"shutdown","params":{}}
 ```
 
@@ -347,8 +374,8 @@ metadata, so clips with different presets can live in one job with deterministic
   `respawn`, optional `nextStart`/`tailSecs`); otherwise it warns and skips the reaction tail.
 - `fixDemo: false` is always sent; the sidecar never runs `fixdemo.cjs`, never modifies the original
   demo, and the record path never calls network/download/update functions (only explicit
-  `assets.check`/`assets.update` may network). `-insecure` HLAE/CS2 injection is the expected
-  recording setup, not a sidecar download.
+  `assets.update` with a supplied vetted target may network; `assets.check` is local-only).
+  `-insecure` HLAE/CS2 injection is the expected recording setup, not a sidecar download.
 
 ## Camera presets (Slice 4B)
 
