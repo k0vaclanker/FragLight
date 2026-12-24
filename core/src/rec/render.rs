@@ -78,6 +78,12 @@ pub struct Clip {
     // the clip's demo when the job has several (an edit): the game moves to the next one itself, no restart
     #[serde(default)]
     pub demo: Option<String>,
+    // Slice 4C pass planner: request-flat output index for parts/part_NN.mp4 (defaults to take order)
+    #[serde(default)]
+    pub part_index: Option<usize>,
+    // Slice 4C pass planner: recording pass id; a change reloads the demo even when it stays the same
+    #[serde(default)]
+    pub pass: Option<u32>,
     // a piece of a moment with the long gap between kills cut out:
     // pieces of one group get merged back into one clip after recording
     #[serde(default)]
@@ -418,6 +424,12 @@ fn default_start_key() -> String { "f10".into() }
 // Deterministic per-clip output name in parts_dir (also used by the headless sidecar)
 pub fn part_file_name(index: usize) -> String {
     format!("part_{index:02}.mp4")
+}
+
+// Output index for a take: the pass planner's explicit request-flat `partIndex` when present,
+// otherwise the take/recording order (desktop GUI and legacy jobs keep the old numbering).
+fn clip_output_index(clip: &Clip, take_index: usize) -> usize {
+    clip.part_index.unwrap_or(take_index)
 }
 
 // Player display names are only used as a fallback when no numeric slot is available. Strip command
@@ -1559,8 +1571,12 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
     // doesn't restart and F10 is only needed in the first demo. mirv_cmd survives the demo switch.
     let n = j.clips.len();
     let demo_of = |i: usize| j.clips[i].demo.as_deref().unwrap_or(&j.demo);
-        // index right after the last clip of the same demo
-    let group_end = |i: usize| (i..n).find(|&k| k + 1 >= n || demo_of(k + 1) != demo_of(i)).map_or(n, |k| k + 1);
+        // a recording group is contiguous clips of the same demo in the same planned pass; a pass
+        // split on the same demo still reloads the demo (playdemo), exactly like a demo change
+    let pass_of = |i: usize| j.clips[i].pass;
+    let same_group = |a: usize, b: usize| demo_of(a) == demo_of(b) && pass_of(a) == pass_of(b);
+        // index right after the last clip of the same demo/pass group
+    let group_end = |i: usize| (i..n).find(|&k| k + 1 >= n || !same_group(k + 1, i)).map_or(n, |k| k + 1);
     let mut files: Vec<(String, String)> = if j.auto_start {
         vec![(ARM.into(), "exec clipforge_run\n".into())]
     } else {
@@ -1628,13 +1644,15 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         let mute_reps = !reps.is_empty() && !clip_replay_voice(j, cl);
         if mute_reps { end += &voice; }
         if cl.over.is_some() { end += "cl_demo_predict 1\n"; }
-        let last_in_demo = group_end(i) == i + 1;
-        if leaves_clip(cl) && !last_in_demo {
+        let last_in_pass = group_end(i) == i + 1;
+        if leaves_clip(cl) && !last_in_pass {
         // after a replay, restore the schedule of the remaining clips
             end += &format!("exec cf_{i}_rest\n");
         }
         if let Some(nx) = j.clips.get(i + 1) {
-            if last_in_demo {
+            if last_in_pass {
+                // next demo or next pass of the same demo: clear the schedule, load the next
+                // group's schedule and reload the demo via playdemo
                 end += &format!("mirv_cmd clear\nexec cf_{}_load\nplaydemo \"{}\"\n", i + 1, demo_of(i + 1).replace('\\', "/"));
             } else {
                 end += &format!("demo_gototick {}\n", nx.start.saturating_sub(64));
@@ -1742,7 +1760,7 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         }
             // the first clip of the next demo: its schedule and, once the demo starts playing, settings and
             // a seek to the clip (right after playdemo there's nothing to seek yet)
-        if i > 0 && demo_of(i) != demo_of(i - 1) {
+        if i > 0 && !same_group(i, i - 1) {
             let mut go = per_demo.clone();
             if j.clips[i].start > 200 { go += &format!("demo_gototick {}\n", j.clips[i].start - 64); }
             files.push((format!("cf_{i}_go"), go));
@@ -2482,12 +2500,14 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                 had_no_video |= video_missing(d);
                 let clip = job.clips.get(i).cloned().unwrap_or_else(|| Clip {
                     account_id: 0, name: String::new(), round: 0, start: 0, end: 0, slot: 1,
-                    kill_ticks: vec![], hits: vec![], drops: vec![], music_start: None, cine: None, hs_ticks: vec![], shot_ticks: vec![], inserts: vec![], music_fade_in: None, music_fade_out: None, night: false, clean: false, demo: None, group: None, voice: None, tail: None, over: None, speed: vec![],
+                    kill_ticks: vec![], hits: vec![], drops: vec![], music_start: None, cine: None, hs_ticks: vec![], shot_ticks: vec![], inserts: vec![], music_fade_in: None, music_fade_out: None, night: false, clean: false, demo: None, part_index: None, pass: None, group: None, voice: None, tail: None, over: None, speed: vec![],
                     fx: ClipFx::default(),
                 });
+                // pass planner reorder/split: parts and sidecar-prepared HUD dirs map by request-flat index
+                let out_index = clip_output_index(&clip, i);
                             // "2026-10-30 15-40-12 R05 3K.mp4" sorts by time like the other videos in the folder
                 let dst = match &job.parts_dir {
-                    Some(pd) => { let _ = fs::create_dir_all(pd); PathBuf::from(pd).join(part_file_name(i)) }
+                    Some(pd) => { let _ = fs::create_dir_all(pd); PathBuf::from(pd).join(part_file_name(out_index)) }
                     None => out.join(match (clip.round, clip.kill_ticks.len()) {
                             // a piece of a moment: names must differ (two pieces can both be 1K)
                         _ if clip.group.is_some() => format!("{prefix} R{:02} part {:02}.mp4", clip.round, i + 1),
@@ -2498,11 +2518,11 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                 };
                 let dst = if job.parts_dir.is_some() { dst } else { unique_name(dst, &mut names) };
                                 // Raw footage is deleted only after a successful merge, otherwise it stays so the recording isn't lost
-                let hud_dir = work.join(format!("hud_{i}"));
+                let hud_dir = work.join(format!("hud_{out_index}"));
                 let clip_hud_mode = clip_hud(&job, &clip);
                 let clip_keys_on = clip_keys(&job, &clip);
                 let hud = (clip_hud_mode == "match" || clip_keys_on).then_some(hud_dir.as_path());
-                let lyr_dir = work.join(format!("lyr_{i}"));
+                let lyr_dir = work.join(format!("lyr_{out_index}"));
                 let done_before = handled.len() - 1;
                 let on_progress = |f: f64| emit(rec, (done_before as f64 + f) / total as f64);
                 if job.ultra && ultra_got.is_none() {
@@ -3333,6 +3353,127 @@ mod sidecar_tests {
         assert_eq!(part_file_name(1), "part_01.mp4");
         assert_eq!(part_file_name(99), "part_99.mp4");
         assert_eq!(part_file_name(100), "part_100.mp4");
+    }
+
+    #[test]
+    fn same_demo_pass_split_reloads_demo_and_scopes_rest_schedule() {
+        let mut j = job(true, &[]);
+        j.clips[0].pass = Some(0);
+        j.clips[1].pass = Some(1);
+        let (head, run, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+        // startup still runs the first pass's schedule and seeks to clip 0 only
+        assert!(run.contains("mirv_cmd addAtTick 1000 \"exec cf_0_s\"\n"));
+        assert!(!run.contains("mirv_cmd addAtTick 3000 \"exec cf_1_s\"\n"));
+        // clip 0 ends by clearing the schedule, loading pass 1's schedule and reloading the same demo
+        let end0 = file(&files, "cf_0_e");
+        assert!(
+            end0.contains("mirv_cmd clear\nexec cf_1_load\nplaydemo \"x.dem\"\n"),
+            "{end0}"
+        );
+        // pass 1's load cfg carries only its own clip schedule and arms cf_1_go at demo tick 96
+        let load1 = file(&files, "cf_1_load");
+        assert!(load1.contains("mirv_cmd addAtTick 3000 \"exec cf_1_s\"\n"), "{load1}");
+        assert!(load1.contains("mirv_cmd addAtTick 96 \"exec cf_1_go\"\n"), "{load1}");
+        assert!(!load1.contains("cf_0_s"), "{load1}");
+        // cf_1_go reapplies per-demo settings and seeks to the first clip of the pass
+        let go1 = file(&files, "cf_1_go");
+        assert!(go1.contains("mirv_script_load \"mirv_script_spec_lock.js\"\n"));
+        assert!(go1.ends_with("demo_gototick 2936\n"), "{go1}");
+        // group-scoped restore schedule is not emitted across a pass boundary
+        assert!(files.iter().all(|(name, _)| name != "cf_0_rest"));
+        assert!(head.contains("mirv_cmd addAtTick 96 \"exec clipforge_arm\"\n"));
+    }
+
+    #[test]
+    fn pass_split_with_insert_leaves_clip_reload_without_cross_pass_rest() {
+        let mut j = job(true, &[]);
+        j.clips[0].pass = Some(0);
+        j.clips[1].pass = Some(1);
+        j.clips[0].inserts = vec![Insert {
+            kill: 1500,
+            from: 1500,
+            to: 1564,
+            xml: "<campath/>".into(),
+        }];
+        let (_, _, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+        // insert ends the clip through cf_0_e, which reloads the demo for pass 1
+        assert!(file(&files, "cf_0_ins0_x").ends_with("exec cf_0_e\n"));
+        assert!(file(&files, "cf_0_e").contains("exec cf_1_load\nplaydemo \"x.dem\"\n"));
+        assert!(files.iter().all(|(name, _)| name != "cf_0_rest"));
+    }
+
+    #[test]
+    fn non_overlap_pass_fields_keep_cfg_byte_identical() {
+        // same demo, two clips in one pass: explicit pass 0 matches legacy jobs without pass fields
+        let legacy = job(true, &[]);
+        let mut raw = job_json(true, &[]);
+        raw["clips"][0]["pass"] = serde_json::json!(0);
+        raw["clips"][1]["pass"] = serde_json::json!(0);
+        let with_pass: Job = serde_json::from_value(raw).unwrap();
+        assert_eq!(
+            build_cfg(&legacy, 60, Path::new("w"), Path::new("cfg")),
+            build_cfg(&with_pass, 60, Path::new("w"), Path::new("cfg"))
+        );
+
+        // multi-demo boundary: pass ids changed together with the demo keep the same load/go cfgs
+        let clip = |s: u32, e: u32| {
+            serde_json::json!({
+                "accountId": 1, "name": "a", "round": 3, "start": s, "end": e, "slot": 2
+            })
+        };
+        let mut multi = job_json(true, &[]);
+        multi["clips"] = serde_json::Value::Array(vec![
+            clip(1000, 2000),
+            clip(3000, 4000),
+            serde_json::json!({
+                "accountId": 1, "name": "b", "round": 1, "start": 500, "end": 900, "slot": 2, "demo": "y.dem"
+            }),
+        ]);
+        let legacy_multi: Job = serde_json::from_value(multi.clone()).unwrap();
+        multi["clips"][0]["pass"] = serde_json::json!(0);
+        multi["clips"][1]["pass"] = serde_json::json!(0);
+        multi["clips"][2]["pass"] = serde_json::json!(1);
+        let planned_multi: Job = serde_json::from_value(multi).unwrap();
+        assert_eq!(
+            build_cfg(&legacy_multi, 60, Path::new("w"), Path::new("cfg")),
+            build_cfg(&planned_multi, 60, Path::new("w"), Path::new("cfg"))
+        );
+    }
+
+    #[test]
+    fn part_index_maps_parts_output_and_defaults_to_take_order() {
+        let legacy = job(true, &[]);
+        assert_eq!(clip_output_index(&legacy.clips[0], 0), 0);
+        assert_eq!(clip_output_index(&legacy.clips[1], 1), 1);
+
+        // recording order swapped/split: take 0 writes flat part_02, take 1 writes flat part_00
+        let mut raw = job_json(true, &[]);
+        raw["clips"][0]["partIndex"] = serde_json::json!(2);
+        raw["clips"][1]["partIndex"] = serde_json::json!(0);
+        let planned: Job = serde_json::from_value(raw).unwrap();
+        assert_eq!(planned.clips[0].part_index, Some(2));
+        assert_eq!(planned.clips[1].part_index, Some(0));
+        assert_eq!(
+            part_file_name(clip_output_index(&planned.clips[0], 0)),
+            "part_02.mp4"
+        );
+        assert_eq!(
+            part_file_name(clip_output_index(&planned.clips[1], 1)),
+            "part_00.mp4"
+        );
+        // pass fields deserialize independently of partIndex
+        let with_pass: Job = serde_json::from_value(serde_json::json!({
+            "demo": "x.dem", "hlae": "h", "cs2": "c", "out": "o", "fps": 60, "blur": false, "fov": 90,
+            "width": 1280, "height": 960, "crf": 18, "vmFov": 68.0, "vmX": 2.5, "vmY": 0.0, "vmZ": -1.5,
+            "voiceIndices": 0, "voiceIndicesHigh": 0, "autoStart": true,
+            "clips": [{
+                "accountId": 1, "name": "a", "round": 3, "start": 1000, "end": 2000, "slot": 2,
+                "partIndex": 4, "pass": 7, "splitReason": "lead-in"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(with_pass.clips[0].pass, Some(7));
+        assert_eq!(clip_output_index(&with_pass.clips[0], 0), 4);
     }
 
     #[test]

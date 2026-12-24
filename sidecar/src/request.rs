@@ -190,6 +190,8 @@ pub struct ClipRef {
     pub clip_id: String,
     pub index: usize,
     pub camera: Option<Value>,
+    pub pass: Option<u32>,
+    pub split_reason: Option<String>,
 }
 
 pub struct MappedJob {
@@ -384,6 +386,41 @@ pub fn validate_request(req: &RecordingRequest) -> Result<(), String> {
     Ok(())
 }
 
+// Last tick visited by a clip take, including appended camera inserts / replays / reaction tail
+// (reported to the planner for metadata; intra-take backward seeks remain in 4C).
+fn clip_take_end_tick(end_tick: u32, clip_json: &Value) -> u32 {
+    let mut end = end_tick;
+    let mut bump = |tick: u32| {
+        end = end.max(tick);
+    };
+    if let Some(inserts) = clip_json.get("inserts").and_then(Value::as_array) {
+        for ins in inserts {
+            if let Some(to) = ins.get("to").and_then(Value::as_u64) {
+                bump(to.min(u32::MAX as u64) as u32);
+            }
+        }
+    }
+    if let Some(to) = clip_json
+        .get("tail")
+        .and_then(|t| t.get("to"))
+        .and_then(Value::as_u64)
+    {
+        bump(to.min(u32::MAX as u64) as u32);
+    }
+    if let Some(cine) = clip_json.get("cine") {
+        if let Some(victims) = cine.get("victims").and_then(Value::as_array) {
+            for v in victims {
+                if let Some(kill) = v.get("kill").and_then(Value::as_u64) {
+                    bump(kill.saturating_add(48).min(u32::MAX as u64) as u32);
+                }
+            }
+        } else if let Some(kill) = cine.get("kill").and_then(Value::as_u64) {
+            bump(kill.saturating_add(48).min(u32::MAX as u64) as u32);
+        }
+    }
+    end
+}
+
 pub fn build_engine_job(
     req: &RecordingRequest,
     demos: &HashMap<String, String>,
@@ -392,7 +429,8 @@ pub fn build_engine_job(
     validate_request(req)?;
     let parts_dir = join_path_str(&req.work_dir, "parts");
     let cs2_exe = cs2_exe_path(&req.cs2.dir);
-    let mut clips_json = Vec::new();
+    let mut flat_clip_jsons: Vec<Value> = Vec::new();
+    let mut planner_clips: Vec<crate::planner::PlanClip> = Vec::new();
     let mut clip_refs = Vec::new();
     let mut first_demo: Option<String> = None;
     let mut warnings: Vec<String> = Vec::new();
@@ -636,7 +674,7 @@ pub fn build_engine_job(
                 camera_meta = serde_json::to_value(&plan.metadata).ok();
             }
 
-            let index = clips_json.len();
+            let flat_index = clip_refs.len();
             let mut clip_json = json!({
                 "accountId": account_id,
                 "name": name.clone(),
@@ -668,13 +706,50 @@ pub fn build_engine_job(
             if !camera_inserts.is_empty() {
                 clip_json["inserts"] = Value::Array(camera_inserts);
             }
-            clips_json.push(clip_json);
+            let take_end_tick = clip_take_end_tick(clip.end_tick, &clip_json);
+            planner_clips.push(
+                crate::planner::PlanClip::new(
+                    flat_index,
+                    job.id.clone(),
+                    clip.id.clone(),
+                    play_path.clone(),
+                    clip.start_tick,
+                    clip.end_tick,
+                )
+                .with_take_end(take_end_tick),
+            );
+            flat_clip_jsons.push(clip_json);
             clip_refs.push(ClipRef {
                 job_id: job.id.clone(),
                 clip_id: clip.id.clone(),
-                index,
+                index: flat_index,
                 camera: camera_meta,
+                pass: None,
+                split_reason: None,
             });
+        }
+    }
+
+    // Slice 4C: forward-only pass planning reorders clips for recording while keeping each clip's
+    // request-flat `partIndex` (and result association) stable.
+    let plan = crate::planner::plan_passes(&planner_clips);
+    warnings.extend(plan.warnings.iter().cloned());
+    let mut ordered_clips: Vec<Value> = Vec::with_capacity(flat_clip_jsons.len());
+    for planned in plan.ordered_clips() {
+        let Some(mut clip_json) = flat_clip_jsons.get(planned.flat_index).cloned() else {
+            continue;
+        };
+        if let Some(obj) = clip_json.as_object_mut() {
+            obj.insert("partIndex".into(), json!(planned.flat_index));
+            obj.insert("pass".into(), json!(planned.pass_index));
+            if let Some(reason) = planned.split_reason {
+                obj.insert("splitReason".into(), json!(reason.as_str()));
+            }
+        }
+        ordered_clips.push(clip_json);
+        if let Some(r) = clip_refs.get_mut(planned.flat_index) {
+            r.pass = Some(planned.pass_index as u32);
+            r.split_reason = planned.split_reason.map(|r| r.as_str().to_string());
         }
     }
 
@@ -685,7 +760,7 @@ pub fn build_engine_job(
         "hlae": req.hlae.exe.trim(),
         "cs2": cs2_exe,
         "out": req.work_dir,
-        "clips": clips_json,
+        "clips": ordered_clips,
         "fps": req.hlae.fps,
         "blur": false,
         "blurSamples": 3,
@@ -1670,6 +1745,136 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|w| w.contains("clip-b") && w.contains("falling back to POV"))
+        );
+    }
+
+    #[test]
+    fn pass_planner_reorders_same_demo_clips_but_keeps_flat_indices_and_camera_metadata() {
+        let mut req = sample_request();
+        // same demo clips requested out of tick order (non-overlapping): planner sorts by startTick
+        req.jobs[0].clips[0].start_tick = 1000;
+        req.jobs[0].clips[0].end_tick = 2000;
+        req.jobs[0].clips[1].start_tick = 200;
+        req.jobs[0].clips[1].end_tick = 500;
+        req.jobs[0].clips[0].preset = Some(json!({
+            "id": "death-orbit",
+            "camera": { "mode": "orbit", "anchor": "last-kill", "target": "victim", "durationSec": 0.5 }
+        }));
+        req.jobs[0].clips[0].camera_anchors = Some(camera_anchors_for(1200));
+
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        // no split warnings: one pass per demo, just deterministic reordering within demo A
+        assert!(
+            !mapped.warnings.iter().any(|w| w.contains("pass planner")),
+            "{:?}",
+            mapped.warnings
+        );
+        let clips = mapped.job["clips"].as_array().unwrap();
+        assert_eq!(clips.len(), 3);
+        // recording order: demo A sorted by startTick -> clip-b (flat 1), clip-a (flat 0); then demo B (flat 2)
+        assert_eq!(clips[0]["start"], 200);
+        assert_eq!(clips[0]["partIndex"], 1);
+        assert_eq!(clips[0]["pass"], 0);
+        assert!(clips[0].get("inserts").is_none());
+        assert_eq!(clips[1]["start"], 1000);
+        assert_eq!(clips[1]["partIndex"], 0);
+        assert_eq!(clips[1]["pass"], 0);
+        assert_eq!(clips[1]["inserts"].as_array().unwrap().len(), 1);
+        assert_eq!(clips[2]["partIndex"], 2);
+        assert_eq!(clips[2]["pass"], 1);
+        assert!(clips.iter().all(|c| c.get("splitReason").is_none()));
+
+        // result refs stay in flattened request order and camera metadata stays on the flat clip
+        assert_eq!(
+            mapped
+                .clips
+                .iter()
+                .map(|c| (c.job_id.as_str(), c.clip_id.as_str(), c.index))
+                .collect::<Vec<_>>(),
+            vec![
+                ("job-1", "clip-a", 0),
+                ("job-1", "clip-b", 1),
+                ("job-2", "clip-c", 2)
+            ]
+        );
+        assert!(mapped.clips[0].camera.is_some());
+        assert_eq!(mapped.clips[0].camera.as_ref().unwrap()["used"], true);
+        assert!(mapped.clips[1].camera.is_none());
+        assert!(mapped.clips[2].camera.is_none());
+        // each flat output maps deterministically to parts/part_NN.mp4
+        assert_eq!(
+            mapped
+                .clips
+                .iter()
+                .map(|c| clipforge_core::rec::render::part_file_name(c.index))
+                .collect::<Vec<_>>(),
+            vec!["part_00.mp4", "part_01.mp4", "part_02.mp4"]
+        );
+    }
+
+    #[test]
+    fn pass_planner_splits_overlapping_same_demo_clips_and_reports_pass_warnings() {
+        let mut req = sample_request();
+        req.jobs[0].clips[0].start_tick = 3000;
+        req.jobs[0].clips[0].end_tick = 5000;
+        req.jobs[0].clips[1].start_tick = 3500;
+        req.jobs[0].clips[1].end_tick = 4500;
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        let clips = mapped.job["clips"].as_array().unwrap();
+        // clip-b starts before clip-a ends -> new pass on the same demo, then demo B is its own pass
+        assert_eq!(clips[0]["start"], 3000);
+        assert_eq!(clips[0]["partIndex"], 0);
+        assert_eq!(clips[0]["pass"], 0);
+        assert_eq!(clips[1]["start"], 3500);
+        assert_eq!(clips[1]["partIndex"], 1);
+        assert_eq!(clips[1]["pass"], 1);
+        assert_eq!(clips[1]["splitReason"], "overlap");
+        assert_eq!(clips[2]["partIndex"], 2);
+        assert_eq!(clips[2]["pass"], 2);
+        assert_eq!(mapped.clips[0].pass, Some(0));
+        assert_eq!(mapped.clips[1].pass, Some(1));
+        assert_eq!(mapped.clips[1].split_reason.as_deref(), Some("overlap"));
+        assert_eq!(mapped.clips[2].pass, Some(2));
+        assert_eq!(mapped.clips[2].split_reason, None);
+        let planner_warnings: Vec<&String> = mapped
+            .warnings
+            .iter()
+            .filter(|w| w.contains("pass planner"))
+            .collect();
+        assert_eq!(planner_warnings.len(), 1, "{:?}", mapped.warnings);
+        let w = planner_warnings[0];
+        assert!(w.contains("starts recording pass 1"), "{w}");
+        assert!(w.contains("overlap"), "{w}");
+        assert!(w.contains("clip-b"), "{w}");
+        // flattened result refs and part file mapping remain untouched
+        assert_eq!(
+            mapped.clips.iter().map(|c| c.index).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn pass_planner_splits_lead_in_and_keeps_demo_grouping_for_multiple_demos() {
+        let mut req = sample_request();
+        // clip-b starts at previous clip end + 191 -> lead-in split
+        req.jobs[0].clips[0].start_tick = 1000;
+        req.jobs[0].clips[0].end_tick = 2000;
+        req.jobs[0].clips[1].start_tick = 2000 + crate::planner::PREROLL_TICKS - 1;
+        req.jobs[0].clips[1].end_tick = 4000;
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        let clips = mapped.job["clips"].as_array().unwrap();
+        assert_eq!(clips[1]["splitReason"], "lead-in");
+        assert_eq!(clips[1]["pass"], 1);
+        assert!(mapped.warnings.iter().any(|w| w.contains("lead-in")));
+        // demo B follows its own first pass with a new pass id
+        assert_eq!(clips[2]["pass"], 2);
+        assert_eq!(clips[2]["partIndex"], 2);
+        // no duplicate/lost clips and no second terminal concept here: just deterministic job shape
+        assert_eq!(
+            mapped.job,
+            build_engine_job(&req, &demos_for(&req), "stamp")
+                .unwrap()
+                .job
         );
     }
 
