@@ -1,5 +1,17 @@
+use std::process::{Command, ExitStatus, Stdio};
+
+/// Runs a child with every inherited standard handle detached from the sidecar's protocol stdout.
+/// `.output()` calls capture stdout/stderr through pipes and do not need this helper.
+pub(crate) fn quiet_status(cmd: &mut Command) -> std::io::Result<ExitStatus> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.status()
+}
+
 // Rendering: HLAE + CS2 record the clips, ffmpeg builds the video.
 pub mod assets;
+pub(crate) mod asset_net;
 pub mod crash;
 pub mod display;
 pub mod ffmpeg;

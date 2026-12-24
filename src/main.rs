@@ -399,14 +399,8 @@ impl App {
         // first run (or CLIPFORGE_SETUP=step for testing): the setup wizard over everything
         let forced = std::env::var("CLIPFORGE_SETUP").ok().and_then(|s| s.parse::<usize>().ok());
         let setup = if forced.is_some() || !app.settings.setup_done { app.setup_open(forced.unwrap_or(0)) } else { Task::none() };
-        // a quiet update check once the window is up
-        let upd = Task::perform(
-            blocking(|| {
-                std::thread::sleep(Duration::from_secs(4));
-                clipforge_core::update::check()
-            }),
-            |r| Msg::Upd(update_view::UMsg::Checked(false, r)),
-        );
+        // Fork: inherited upstream self-update is disabled (no background update check/network).
+        let upd = Task::none();
         // renders by all users for the Settings counter (it's also refreshed on every visit there)
         let renders = Task::perform(blocking(clipforge_core::badges::global_renders), |n| Msg::Settings(settings_view::SMsg::Renders(n)));
         // CLIPFORGE_SNAP=<png>: save a window screenshot after CLIPFORGE_SNAP_WAIT seconds (default 6) and quit

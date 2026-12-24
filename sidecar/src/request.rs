@@ -11,6 +11,9 @@ pub const STEAM64_BASE: u64 = 76561197960265728;
 pub const DEFAULT_FOV: u32 = 90;
 pub const DEFAULT_START_KEY: &str = "f10";
 pub const PART_CRF: u32 = 18;
+/// The engine (render.rs) and scripts/hud.cjs use a fixed 64-tick timebase; reject non-64 demos
+/// instead of silently mixing tick rates between camera (job.tickrate) and core/prep timing.
+pub const SUPPORTED_TICKRATE: u32 = 64;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -188,6 +191,7 @@ pub struct HitSpec {
 pub struct ClipRef {
     pub job_id: String,
     pub clip_id: String,
+    pub round: u32,
     pub index: usize,
     pub camera: Option<Value>,
     pub pass: Option<u32>,
@@ -298,17 +302,29 @@ fn resolve_voice(
                 );
             };
             let want_team = mode == "team";
-            let mut mask = 0i64;
+            // tv_listen_voice_indices (lo) covers slots 1..=32, _h (hi) covers slots 33..=64.
+            // Build both as unsigned 32-bit words so slot 64 never shifts into the sign bit of
+            // an i64 (the old 1i64 << 63 produced a negative console value).
+            let mut lo = 0u32;
+            let mut hi = 0u32;
             for m in roster {
                 let Some(slot) = m.slot.filter(|s| (1..=64).contains(s)) else {
                     continue;
                 };
                 let Some(team) = m.team else { continue };
                 if (team == me) == want_team {
-                    mask |= 1i64 << (slot - 1);
+                    if slot <= 32 {
+                        lo |= 1u32 << (slot - 1);
+                    } else {
+                        hi |= 1u32 << (slot - 33);
+                    }
                 }
             }
-            ((mask, 0), if want_team { "team" } else { "enemy" }, None)
+            (
+                (lo as i64, hi as i64),
+                if want_team { "team" } else { "enemy" },
+                None,
+            )
         }
         _ => ((0, 0), "none", None),
     }
@@ -363,6 +379,14 @@ pub fn validate_request(req: &RecordingRequest) -> Result<(), String> {
         if slot > 64 {
             return Err(format!(
                 "job {}: player slot must be between 0 and 64",
+                job.id
+            ));
+        }
+        if let Some(tickrate) = job.tickrate
+            && tickrate != SUPPORTED_TICKRATE
+        {
+            return Err(format!(
+                "job {}: tickrate {tickrate} is unsupported; the recording engine and hud.cjs assume {SUPPORTED_TICKRATE}-tick demos",
                 job.id
             ));
         }
@@ -650,7 +674,7 @@ pub fn build_engine_job(
                 let camera_ctx = crate::camera::CameraCtx {
                     clip_start: clip.start_tick,
                     clip_end: clip.end_tick,
-                    tickrate: job.tickrate.unwrap_or(64).max(1),
+                    tickrate: job.tickrate.unwrap_or(SUPPORTED_TICKRATE),
                     last_kill_tick: kill_ticks.iter().copied().max(),
                     pov_steamid: job.player.steamid.as_deref(),
                     pov_slot: job.player.slot.map(|s| s as u8),
@@ -722,6 +746,7 @@ pub fn build_engine_job(
             clip_refs.push(ClipRef {
                 job_id: job.id.clone(),
                 clip_id: clip.id.clone(),
+                round: clip.round,
                 index: flat_index,
                 camera: camera_meta,
                 pass: None,
@@ -801,6 +826,7 @@ pub fn build_engine_job(
         "stretch": false,
         "merge": false,
         "keepParts": false,
+        "keepRaw": options.keep_raw,
         "partsDir": parts_dir,
         "reshade": false,
         "ultra": false,
@@ -902,15 +928,15 @@ fn sanitize_demo_stem(stem: &str) -> String {
     }
 }
 
-// Deterministic unique .dem name for csgoDir/demolab_tmp (no network, no random).
-pub fn temp_demo_filename(demo_path: &str) -> String {
-    let key = if cfg!(windows) {
-        normalize_lexical(demo_path).to_ascii_lowercase()
-    } else {
-        normalize_lexical(demo_path)
-    };
-    let hash = fnv1a64(key.as_bytes());
+fn temp_demo_filename_with_key(demo_path: &str, key_suffix: &str) -> String {
     let plain = normalize_lexical_slashes(demo_path);
+    let base_key = if cfg!(windows) {
+        plain.to_ascii_lowercase()
+    } else {
+        plain.clone()
+    };
+    let key = format!("{base_key}\0{}", key_suffix.trim());
+    let hash = fnv1a64(key.as_bytes());
     let name = plain.rsplit('/').next().unwrap_or(&plain);
     let stem = if let Some((head, tail)) = name.rsplit_once('.') {
         if tail.eq_ignore_ascii_case("dem") {
@@ -922,6 +948,17 @@ pub fn temp_demo_filename(demo_path: &str) -> String {
         name
     };
     format!("{}-{hash:016x}.dem", sanitize_demo_stem(stem))
+}
+
+// Deterministic unique .dem name for csgoDir/demolab_tmp (no network, no random).
+pub fn temp_demo_filename(demo_path: &str) -> String {
+    temp_demo_filename_with_key(demo_path, "")
+}
+
+// Run-owned deterministic .dem name for csgoDir/demolab_tmp: includes runId so a concurrent or
+// crashed run's file at a deterministic path is never mistaken for ours or deleted.
+pub fn temp_demo_filename_for_run(demo_path: &str, run_id: &str) -> String {
+    temp_demo_filename_with_key(demo_path, run_id)
 }
 
 fn normalize_lexical_slashes(path: &str) -> String {
@@ -1173,6 +1210,16 @@ mod tests {
         assert_eq!(resolve_account_id(&too_big), 0);
         let missing = PlayerSpec::default();
         assert_eq!(resolve_account_id(&missing), 0);
+    }
+
+    #[test]
+    fn temp_demo_filename_is_run_owned() {
+        let a = temp_demo_filename_for_run("/home/me/x.dem", "run-1");
+        let b = temp_demo_filename_for_run("/home/me/x.dem", "run-1");
+        let c = temp_demo_filename_for_run("/home/me/x.dem", "run-2");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(a.starts_with("x-") && a.ends_with(".dem"), "{a}");
     }
 
     #[test]
@@ -1486,6 +1533,103 @@ mod tests {
         );
     }
 
+    #[test]
+    fn voice_masks_split_slots_33_to_64_into_high_word() {
+        let player = PlayerSpec {
+            steamid: Some("76561198000000000".into()),
+            name: Some("Me".into()),
+            slot: Some(32),
+            account_id: Some(1),
+        };
+        let roster = vec![
+            RosterMember {
+                steamid: Some("76561198000000000".into()),
+                account_id: Some(1),
+                slot: Some(32),
+                team: Some(2),
+            },
+            RosterMember {
+                steamid: None,
+                account_id: None,
+                slot: Some(64),
+                team: Some(2),
+            },
+            RosterMember {
+                steamid: None,
+                account_id: None,
+                slot: Some(33),
+                team: Some(3),
+            },
+        ];
+        // slot 32 lives in the low word bit 31
+        let (team, mode, warn) = resolve_voice("team", &player, &roster);
+        assert_eq!(mode, "team");
+        assert!(warn.is_none());
+        assert_eq!(team, ((1u32 << 31) as i64, 0));
+        // slot 64 lives in the high word bit 31 (never a negative 64-bit value)
+        assert_eq!(team.1, (1u32 << 31) as i64);
+        // slot 33 is high word bit 0; enemy picks the opposite team
+        let (enemy, mode, warn) = resolve_voice("enemy", &player, &roster);
+        assert_eq!(mode, "enemy");
+        assert!(warn.is_none());
+        assert_eq!(enemy, (0, 1));
+        // mixed roster keeps each word independent
+        let player1 = PlayerSpec {
+            account_id: Some(7),
+            ..Default::default()
+        };
+        let mixed = vec![
+            RosterMember {
+                account_id: Some(7),
+                slot: Some(1),
+                team: Some(2),
+                ..Default::default()
+            },
+            RosterMember {
+                account_id: None,
+                slot: Some(33),
+                team: Some(2),
+                ..Default::default()
+            },
+            RosterMember {
+                account_id: None,
+                slot: Some(32),
+                team: Some(2),
+                ..Default::default()
+            },
+        ];
+        let (mask, _, _) = resolve_voice("team", &player1, &mixed);
+        assert_eq!(mask, ((1u32 | (1u32 << 31)) as i64, 1));
+    }
+
+    #[test]
+    fn rejects_non_64_tickrate_instead_of_mixing_timebases() {
+        let mut req = sample_request();
+        req.jobs[0].tickrate = Some(128);
+        let err = validate_request(&req).unwrap_err();
+        assert!(err.contains("tickrate 128 is unsupported"), "{err}");
+        assert!(err.contains("64-tick"), "{err}");
+        let err = build_engine_job(&req, &demos_for(&req), "stamp")
+            .err()
+            .unwrap();
+        assert!(err.contains("unsupported"), "{err}");
+        req.jobs[0].tickrate = Some(64);
+        assert!(validate_request(&req).is_ok());
+        req.jobs[0].tickrate = None;
+        assert!(validate_request(&req).is_ok());
+    }
+
+    #[test]
+    fn keep_raw_option_is_mapped_to_engine_job() {
+        let mut req = sample_request();
+        req.options.keep_raw = true;
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        assert_eq!(mapped.job["keepRaw"], true);
+        req.options.keep_raw = false;
+        let mapped = build_engine_job(&req, &demos_for(&req), "stamp").unwrap();
+        assert_eq!(mapped.job["keepRaw"], false);
+    }
+
     fn camera_anchors_for(kill_tick: u32) -> Value {
         json!({
             "version": 1,
@@ -1692,25 +1836,21 @@ mod tests {
         assert!(mapped.warnings.is_empty());
         assert!(mapped.clips[0].camera.is_none());
 
-        // post-zoom needs no anchors, emits metadata only and no insert; effects-only job shape survives
+        // post-zoom was deferred and must not be accepted as a camera mode; it resolves like any
+        // unknown mode to POV-only parity with no camera metadata and no warning
         let mut post = sample_request();
         post.jobs[0].clips[0].preset = Some(json!({
             "effects": { "slowmo": true },
             "camera": { "mode": "post-zoom", "anchor": "last-kill", "target": "victim" }
         }));
         let mapped = build_engine_job(&post, &demos_for(&post), "stamp").unwrap();
-        assert!(mapped.warnings.is_empty());
+        assert!(mapped.warnings.is_empty(), "{:?}", mapped.warnings);
+        assert!(mapped.clips[0].camera.is_none());
         let clips = mapped.job["clips"].as_array().unwrap();
         assert!(clips[0].get("inserts").is_none());
         assert_eq!(clips[0]["fx"], json!({ "slowmo": true }));
         assert_eq!(clips[1], baseline.job["clips"][1]);
         assert_eq!(clips[2], baseline.job["clips"][2]);
-        let cam = mapped.clips[0].camera.as_ref().unwrap();
-        assert_eq!(cam["mode"], "post-zoom");
-        assert_eq!(cam["used"], false);
-        assert_eq!(cam["fallback"], false);
-        assert_eq!(cam["take"], "post-zoom");
-        assert!(mapped.clips[1].camera.is_none());
     }
 
     #[test]

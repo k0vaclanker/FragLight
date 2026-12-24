@@ -31,6 +31,8 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           rustc --version
           cargo --version
+      # The fork engine/workspace is Windows-build-only (core has unconditional Windows imports), so
+      # Ubuntu CI only checks sidecar formatting; clippy/tests/build/smoke run on windows-latest below.
       # The legacy app/core code predates rustfmt (cargo fmt --all -- --check reports
       # thousands of pre-existing diffs across ~112 files), so formatting is enforced
       # on the new sidecar package to avoid a repo-wide reformat conflicting with main.

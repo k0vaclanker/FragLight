@@ -113,6 +113,20 @@ pub fn check(req: &protocol::Request) -> crate::Outcome {
     }
 }
 
+struct UpdateBusyGuard {
+    state: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for UpdateBusyGuard {
+    fn drop(&mut self) {
+        self.state.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+// Explicit update runs on a worker thread so stdin (record.cancel/shutdown/status) stays
+// responsive while a retrieval/extract is in progress. The active run / concurrent update guard is
+// enforced before spawning; `shutdown`/stdin close ends the process, aborting the in-flight update
+// (temporary update folders are removed at the start of the next update).
 pub fn update(state: &crate::AppState, req: &protocol::Request) -> crate::Outcome {
     let parsed = match parse_asset_params(&req.params, true) {
         Ok(p) => p,
@@ -120,46 +134,89 @@ pub fn update(state: &crate::AppState, req: &protocol::Request) -> crate::Outcom
             return crate::Outcome::response(protocol::err(&req.id, "invalid_request", &e));
         }
     };
+    if !state.try_claim_asset_update() {
+        return crate::Outcome::response(protocol::err(
+            &req.id,
+            "busy",
+            "an asset update is already in progress",
+        ));
+    }
     crate::prep::configure_pov_dir();
     let emitter = state.emitter.clone();
-    let progress_emitter = emitter.clone();
-    emitter.line(&protocol::asset_log_event(
-        &parsed.asset,
-        &format!(
-            "updating asset(s): {} (assetsDir={})",
-            parsed.asset,
-            parsed.assets_dir.as_deref().unwrap_or("<default>")
-        ),
-    ));
-    let on_progress = move |p: core_assets::AssetProgress| {
-        progress_emitter.line(&protocol::asset_progress_event(
-            p.asset, p.step, p.done, p.total, p.progress,
+    let busy = state.asset_update_busy.clone();
+    let request_id = req.id.clone();
+    let asset = parsed.asset.clone();
+    let assets_dir = parsed.assets_dir.clone();
+    let hlae_dir = parsed.hlae_dir.clone();
+    let ffmpeg_path = parsed.ffmpeg_path.clone();
+    let force = parsed.force;
+    let worker = move || {
+        let guard = UpdateBusyGuard { state: busy };
+        emitter.line(&protocol::asset_log_event(
+            &asset,
+            &format!(
+                "updating asset(s): {} (assetsDir={})",
+                asset,
+                assets_dir.as_deref().unwrap_or("<default>")
+            ),
         ));
-    };
-    let result = match core_assets::update(
-        &parsed.asset,
-        parsed.assets_dir.as_deref(),
-        parsed.hlae_dir.as_deref(),
-        parsed.ffmpeg_path.as_deref(),
-        parsed.force,
-        &on_progress,
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            emitter.line(&protocol::asset_log_event(
-                &parsed.asset,
-                &format!("update failed: {e}"),
+        let progress_emitter = emitter.clone();
+        let on_progress = move |p: core_assets::AssetProgress| {
+            progress_emitter.line(&protocol::asset_progress_event(
+                p.asset, p.step, p.done, p.total, p.progress,
             ));
-            return crate::Outcome::response(protocol::err(&req.id, "asset_update_failed", &e));
-        }
+        };
+        let response = match core_assets::update(
+            &asset,
+            assets_dir.as_deref(),
+            hlae_dir.as_deref(),
+            ffmpeg_path.as_deref(),
+            force,
+            &on_progress,
+        ) {
+            Ok(r) => {
+                if !r.failed.is_empty() {
+                    for f in &r.failed {
+                        emitter.line(&protocol::asset_log_event(
+                            &f.asset,
+                            &format!("update failed: {}", f.error),
+                        ));
+                    }
+                }
+                match serde_json::to_value(&r) {
+                    Ok(value) => protocol::ok(&request_id, value),
+                    Err(e) => protocol::err(
+                        &request_id,
+                        "assets_failed",
+                        &format!("cannot serialize assets update result: {e}"),
+                    ),
+                }
+            }
+            Err(e) => {
+                emitter.line(&protocol::asset_log_event(
+                    &asset,
+                    &format!("update failed: {e}"),
+                ));
+                protocol::err(&request_id, "asset_update_failed", &e)
+            }
+        };
+        // release the busy flag before the terminal response is visible to the client
+        drop(guard);
+        emitter.line(&response);
     };
-    match serde_json::to_value(&result) {
-        Ok(value) => crate::Outcome::response(protocol::ok(&req.id, value)),
-        Err(e) => crate::Outcome::response(protocol::err(
-            &req.id,
-            "assets_failed",
-            &format!("cannot serialize assets update result: {e}"),
-        )),
+    match std::thread::Builder::new()
+        .name("fraglight-asset-update".into())
+        .spawn(worker)
+    {
+        Ok(_) => crate::Outcome::deferred(),
+        Err(e) => {
+            state.release_asset_update();
+            crate::Outcome::response(protocol::err(
+                &req.id,
+                "assets_failed",
+                &format!("cannot start asset update worker: {e}"),
+            ))
+        }
     }
 }
 

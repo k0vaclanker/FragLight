@@ -371,3 +371,24 @@ mod real_file {
         println!("{} bytes", std::fs::metadata(&dst).unwrap().len());
     }
 }
+
+// Current FACEIT level and elo of players by steamid (GUI dossier/profile; never on the record path).
+// The FACEIT Data API doesn't answer without a key, the user gets one at developers.faceit.com.
+// Players without a FACEIT account are just skipped.
+pub fn faceit_levels(key: String, steamids: Vec<String>) -> Result<HashMap<String, (u64, u64)>, String> {
+    let mut out = HashMap::new();
+    for id in steamids {
+        let url = format!("https://open.faceit.com/data/v4/players?game=cs2&game_player_id={id}");
+        match ureq::get(&url).header("Authorization", &format!("Bearer {}", key.trim())).call() {
+            Ok(mut r) => {
+                let v: serde_json::Value = serde_json::from_str(&r.body_mut().read_to_string().map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+                let g = &v["games"]["cs2"];
+                if let (Some(l), Some(e)) = (g["skill_level"].as_u64(), g["faceit_elo"].as_u64()) { out.insert(id, (l, e)); }
+            }
+            Err(ureq::Error::StatusCode(401 | 403)) => return Err(t!("FACEIT rejected the API key").into()),
+                Err(_) => {} // 404: the player has no FACEIT
+        }
+    }
+    Ok(out)
+}

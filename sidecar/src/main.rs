@@ -1,6 +1,6 @@
 //! fraglight-engine: headless sidecar for the FragLight recording engine.
 //! Protocol: newline-delimited JSON requests on stdin, responses/events on stdout, diagnostics on stderr.
-//! Recording paths never use the network or auto-download/update: HLAE/FFmpeg/CS2 paths are
+//! Recording paths never use the network or auto-update: HLAE/FFmpeg/CS2 paths are
 //! supplied by the caller. Only explicit `assets.check`/`assets.update` may use the network.
 #![recursion_limit = "256"]
 mod assets;
@@ -135,6 +135,7 @@ struct ActiveRun {
     run_id: String,
     cancel: Arc<AtomicBool>,
     temp: SharedTemp,
+    gate: Gate,
 }
 
 struct RunContext {
@@ -152,6 +153,7 @@ struct RunContext {
 struct AppState {
     emitter: Emitter,
     active: ActiveState,
+    asset_update_busy: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -159,7 +161,29 @@ impl AppState {
         AppState {
             emitter: Emitter::new(),
             active: Arc::new(Mutex::new(None)),
+            asset_update_busy: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn recording_active(&self) -> bool {
+        match self.active.lock() {
+            Ok(g) => g.is_some(),
+            Err(poison) => poison.into_inner().is_some(),
+        }
+    }
+
+    fn asset_update_active(&self) -> bool {
+        self.asset_update_busy.load(Ordering::SeqCst)
+    }
+
+    fn try_claim_asset_update(&self) -> bool {
+        self.asset_update_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    fn release_asset_update(&self) {
+        self.asset_update_busy.store(false, Ordering::SeqCst);
     }
 }
 
@@ -173,6 +197,15 @@ impl Outcome {
     fn response(response: Value) -> Self {
         Outcome {
             response: Some(response),
+            open_gate: None,
+            exit: false,
+        }
+    }
+
+    // Handled asynchronously (the response will be emitted by the worker thread).
+    fn deferred() -> Self {
+        Outcome {
+            response: None,
             open_gate: None,
             exit: false,
         }
@@ -308,9 +341,33 @@ fn finish(ctx: &RunContext, terminal: Terminal) {
     }
 }
 
+fn progress_step(clips: &[request::ClipRef], progress: f32) -> (String, usize) {
+    let normalized = protocol::normalize_progress(progress);
+    let total = clips.len();
+    if total == 0 {
+        return ("Recording".to_string(), 0);
+    }
+    let pos = ((normalized * total as f64).floor() as usize).min(total - 1);
+    let clip = &clips[pos];
+    (
+        format!(
+            "Recording {}/{}: Round {} ({})",
+            pos + 1,
+            total,
+            clip.round,
+            clip.clip_id
+        ),
+        clip.index,
+    )
+}
+
 fn handle_ev(ctx: &RunContext, ev: Ev) {
     match ev {
-        Ev::Progress(p) => ctx.gate.send(protocol::progress_event(&ctx.run_id, p)),
+        Ev::Progress(p) => {
+            let (step, clip_index) = progress_step(&ctx.clips, p);
+            ctx.gate
+                .send(protocol::progress_event(&ctx.run_id, &step, p, clip_index));
+        }
         Ev::Warning(msg) => {
             if let Ok(mut list) = ctx.warnings.lock() {
                 list.push(msg.clone());
@@ -334,7 +391,7 @@ fn handle_ev(ctx: &RunContext, ev: Ev) {
         Ev::Download(name, done, total) => {
             ctx.gate.send(protocol::log_event(
                 &ctx.run_id,
-                &format!("unexpected engine download event: {name} {done:.1}/{total:.1} MB"),
+                &format!("unexpected engine transfer event: {name} {done:.1}/{total:.1} MB"),
             ));
         }
     }
@@ -355,18 +412,15 @@ fn start_record(state: &AppState, req: &Request) -> Outcome {
     if let Err(e) = request::validate_request(&recording) {
         return Outcome::response(protocol::err(id, "invalid_request", &e));
     }
-    {
-        let busy = match state.active.lock() {
-            Ok(g) => g.is_some(),
-            Err(poison) => poison.into_inner().is_some(),
-        };
-        if busy {
-            return Outcome::response(protocol::err(
-                id,
-                "busy",
-                "a recording run is already active",
-            ));
-        }
+    if state.asset_update_active() {
+        return Outcome::response(protocol::err(id, "busy", "an asset update is in progress"));
+    }
+    if state.recording_active() {
+        return Outcome::response(protocol::err(
+            id,
+            "busy",
+            "a recording run is already active",
+        ));
     }
 
     // Configure optional helpers (node/parser/pov/ffmpeg globals) before prepare_run, which may render
@@ -434,6 +488,7 @@ fn start_record(state: &AppState, req: &Request) -> Outcome {
         run_id: run_id.clone(),
         cancel: cancel.clone(),
         temp: temp.clone(),
+        gate: gate.clone(),
     };
     {
         let mut guard = match state.active.lock() {
@@ -501,8 +556,26 @@ fn dispatch(state: &AppState, req: Request) -> Outcome {
         "record.start" => start_record(state, &req),
         "record.cancel" => cancel_record(state, &req),
         "assets.status" => assets::status(&req),
-        "assets.check" => assets::check(&req),
-        "assets.update" => assets::update(state, &req),
+        "assets.check" => {
+            if state.asset_update_active() {
+                Outcome::response(protocol::err(
+                    &req.id,
+                    "busy",
+                    "an asset update is in progress",
+                ))
+            } else if state.recording_active() {
+                Outcome::response(protocol::err(&req.id, "busy", "a recording run is active"))
+            } else {
+                assets::check(&req)
+            }
+        }
+        "assets.update" => {
+            if state.recording_active() {
+                Outcome::response(protocol::err(&req.id, "busy", "a recording run is active"))
+            } else {
+                assets::update(state, &req)
+            }
+        }
         "shutdown" => Outcome {
             response: Some(protocol::ok(&req.id, json!({}))),
             open_gate: None,
@@ -529,6 +602,12 @@ fn shutdown_active(state: &AppState) {
         clipforge_core::rec::render::cancel_render();
         let _ = clipforge_core::rec::render::close_cs2();
         cleanup_shared_temp(&active.temp);
+        // A client waiting on the active run gets an explicit terminal event before exit (gate
+        // guarantees no duplicate/late terminal from the render thread after this).
+        active.gate.send_terminal(protocol::cancelled_event(
+            &active.run_id,
+            "shutdown requested",
+        ));
     }
 }
 
@@ -587,9 +666,44 @@ mod tests {
         }
     }
 
+    // Approximate comment stripping for the static guard: removes `//` line/doc comments while
+    // keeping string literals (URLs/tokens in code would still be caught), and ignores test modules
+    // via `production`.
+    fn code_only(src: &str) -> String {
+        let mut out = String::with_capacity(src.len());
+        for line in src.lines() {
+            let bytes = line.as_bytes();
+            let mut in_str = false;
+            let mut escaped = false;
+            let mut cut = line.len();
+            let mut i = 0;
+            while i < bytes.len() {
+                let c = bytes[i] as char;
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == '"' {
+                        in_str = false;
+                    }
+                } else if c == '"' {
+                    in_str = true;
+                } else if c == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    cut = i;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&line[..cut]);
+            out.push('\n');
+        }
+        out
+    }
+
     #[test]
     fn sidecar_record_path_never_calls_downloads_network_or_assets() {
-        // Non-asset modules: no network, no download/ensure helpers, no core asset module calls.
+        // Non-asset modules: no network, no download/ensure/fetch helpers, no core asset module calls.
         let sources = [
             include_str!("main.rs"),
             include_str!("protocol.rs"),
@@ -600,33 +714,39 @@ mod tests {
             include_str!("planner.rs"),
         ];
         let forbidden = [
-            "ensure_hlae",
-            "ensure_ffmpeg",
-            "ensure_reshade",
             "ureq",
             "reqwest",
-            "download(",
-            "fixdemo.cjs",
             "http://",
             "https://",
+            "ensure_",
+            "fetch",
+            "download",
             "rec::assets",
             "core_assets",
+            "fixdemo.cjs",
         ];
         for src in sources {
-            let prod = production(src);
+            let code = code_only(production(src));
             for word in forbidden {
                 assert!(
-                    !prod.contains(word),
+                    !code.contains(word),
                     "forbidden sidecar call/dependency: {word}"
                 );
             }
         }
         // The record start/cancel/shutdown code itself never touches the asset module.
-        let main_prod = production(include_str!("main.rs"));
+        let main_prod = code_only(production(include_str!("main.rs")));
         let start = main_prod.find("fn start_record").unwrap();
         let end = main_prod.find("fn dispatch").unwrap();
         let record_path = &main_prod[start..end];
-        for word in ["assets::", "rec::assets", "download", "ensure_", "http"] {
+        for word in [
+            "assets::",
+            "rec::assets",
+            "download",
+            "ensure_",
+            "fetch",
+            "http",
+        ] {
             assert!(
                 !record_path.contains(word),
                 "record path must not call/mention {word}"
@@ -634,37 +754,91 @@ mod tests {
         }
         // The asset module may call core asset functions, but has no HTTP client dependency or
         // direct download/ensure calls of its own.
-        let assets_prod = production(include_str!("assets.rs"));
+        let assets_prod = code_only(production(include_str!("assets.rs")));
         for word in [
-            "ensure_hlae",
-            "ensure_ffmpeg",
-            "ensure_reshade",
+            "ensure_",
             "ureq",
             "reqwest",
-            "download(",
-            "fixdemo.cjs",
+            "download",
+            "fetch",
             "http://",
             "https://",
+            "fixdemo.cjs",
         ] {
             assert!(
                 !assets_prod.contains(word),
                 "forbidden sidecar asset call/dependency: {word}"
             );
         }
-        // Core's render path is the record path; it never calls ensure/download or the asset module.
-        let render_prod = production(include_str!("../../core/src/rec/render.rs"));
-        for word in [
-            "ensure_hlae(",
-            "ensure_ffmpeg(",
-            "ensure_reshade(",
-            "rec::assets::",
-            "ffmpeg::download(",
-        ] {
+        // Core's record-reachable modules are network-free: only `assets.rs` + `asset_net.rs` (the
+        // explicit asset manager) may contain HTTP/download code.
+        let core_record_modules = [
+            ("render.rs", include_str!("../../core/src/rec/render.rs")),
+            ("mod.rs", include_str!("../../core/src/rec/mod.rs")),
+            ("pov.rs", include_str!("../../core/src/rec/pov.rs")),
+            ("music.rs", include_str!("../../core/src/rec/music.rs")),
+            ("ffmpeg.rs", include_str!("../../core/src/rec/ffmpeg.rs")),
+            ("hlae.rs", include_str!("../../core/src/rec/hlae.rs")),
+            ("reshade.rs", include_str!("../../core/src/rec/reshade.rs")),
+            (
+                "preflight.rs",
+                include_str!("../../core/src/rec/preflight.rs"),
+            ),
+            ("crash.rs", include_str!("../../core/src/rec/crash.rs")),
+            ("display.rs", include_str!("../../core/src/rec/display.rs")),
+            ("overlay.rs", include_str!("../../core/src/rec/overlay.rs")),
+            ("pixel.rs", include_str!("../../core/src/rec/pixel.rs")),
+            ("sky.rs", include_str!("../../core/src/rec/sky.rs")),
+            ("toast.rs", include_str!("../../core/src/rec/toast.rs")),
+            ("host.rs", include_str!("../../core/src/rec/host.rs")),
+        ];
+        for (name, src) in core_record_modules {
+            let code = code_only(production(src));
+            for word in [
+                "ureq",
+                "reqwest",
+                "http://",
+                "https://",
+                "ensure_",
+                "fetch",
+                "download",
+                "core_assets",
+                "assets::check(",
+                "assets::update(",
+                "assets::status(",
+                "assets::resolve_paths(",
+                "asset_net::latest_release_info",
+                "asset_net::download",
+            ] {
+                assert!(
+                    !code.contains(word),
+                    "core record-reachable module {name} must not contain {word}"
+                );
+            }
+            if name != "mod.rs" {
+                assert!(
+                    !code.contains(".status()"),
+                    "core record-reachable module {name} must use quiet_status() for child processes"
+                );
+            }
+        }
+        // Every `.spawn()` in core render must isolate stdout (pipe for progress or null).
+        let render_code = code_only(production(include_str!("../../core/src/rec/render.rs")));
+        for (idx, _) in render_code.match_indices(".spawn()") {
+            let from = idx.saturating_sub(600);
+            let near = &render_code[from..(idx + 7).min(render_code.len())];
             assert!(
-                !render_prod.contains(word),
-                "core render path must not call {word}"
+                near.contains("Stdio::piped()") || near.contains("Stdio::null()"),
+                "spawn without stdout isolation near: {near}"
             );
         }
+        // The asset manager is the only core network path; it still uses the pinned asset module.
+        let asset_net = production(include_str!("../../core/src/rec/asset_net.rs"));
+        assert!(asset_net.contains("advancedfx/advancedfx"));
+        assert!(asset_net.contains("timeout_global"));
+        let assets_core = production(include_str!("../../core/src/rec/assets.rs"));
+        assert!(assets_core.contains("asset_net::latest_release_info"));
+        assert!(assets_core.contains("asset_net::download"));
         let cargo = include_str!("../Cargo.toml");
         assert!(!cargo.contains("ureq"));
         assert!(!cargo.contains("iced"));
@@ -746,6 +920,7 @@ mod tests {
         let plain = request::ClipRef {
             job_id: "job-1".into(),
             clip_id: "clip-a".into(),
+            round: 7,
             index: 0,
             camera: None,
             pass: None,
@@ -806,6 +981,7 @@ mod tests {
             request::ClipRef {
                 job_id: "job-1".into(),
                 clip_id: "clip-a".into(),
+                round: 7,
                 index: 0,
                 camera: Some(json!({ "mode": "orbit" })),
                 pass: Some(1),
@@ -814,6 +990,7 @@ mod tests {
             request::ClipRef {
                 job_id: "job-1".into(),
                 clip_id: "clip-b".into(),
+                round: 8,
                 index: 1,
                 camera: None,
                 pass: Some(0),
@@ -849,5 +1026,142 @@ mod tests {
         assert!(missing[0].contains("clip 1"));
         assert_eq!(entries[1]["file"], Value::Null);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn progress_event_includes_step_and_clip_index() {
+        let clips = vec![
+            request::ClipRef {
+                job_id: "job-1".into(),
+                clip_id: "clip-a".into(),
+                round: 7,
+                index: 0,
+                camera: None,
+                pass: Some(0),
+                split_reason: None,
+            },
+            request::ClipRef {
+                job_id: "job-1".into(),
+                clip_id: "clip-b".into(),
+                round: 8,
+                index: 1,
+                camera: None,
+                pass: Some(1),
+                split_reason: Some("lead-in".into()),
+            },
+        ];
+        let (step, idx) = progress_step(&clips, 0.0);
+        assert_eq!(step, "Recording 1/2: Round 7 (clip-a)");
+        assert_eq!(idx, 0);
+        let (step, idx) = progress_step(&clips, 60.0);
+        assert_eq!(step, "Recording 2/2: Round 8 (clip-b)");
+        assert_eq!(idx, 1);
+        let (step, idx) = progress_step(&clips, 100.0);
+        assert_eq!(step, "Recording 2/2: Round 8 (clip-b)");
+        assert_eq!(idx, 1);
+    }
+
+    #[test]
+    fn busy_guards_block_asset_update_during_recording_and_record_start_during_update() {
+        let state = AppState::new();
+        let gate = Gate::new(state.emitter.clone());
+        *state.active.lock().unwrap() = Some(ActiveRun {
+            run_id: "run-active".into(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            temp: Arc::new(Mutex::new(prep::TempCleanup::default())),
+            gate,
+        });
+        let out = dispatch(
+            &state,
+            Request {
+                id: json!(1),
+                method: "assets.update".into(),
+                params: json!({ "asset": "ffmpeg" }),
+            },
+        );
+        let resp = out.response.expect("busy response");
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["error"]["code"], "busy");
+        let out = dispatch(
+            &state,
+            Request {
+                id: json!(2),
+                method: "assets.check".into(),
+                params: json!({ "asset": "ffmpeg" }),
+            },
+        );
+        let resp = out.response.expect("busy response");
+        assert_eq!(resp["error"]["code"], "busy");
+        // release active run and claim asset update busy flag: record.start returns busy even
+        // before filesystem preparation (schema validation only)
+        *state.active.lock().unwrap() = None;
+        assert!(state.try_claim_asset_update());
+        let valid = json!({
+            "runId": "r", "workDir": "/w",
+            "hlae": { "exe": "h", "dir": "d", "width": 1280, "height": 960, "fps": 60 },
+            "ffmpeg": { "path": "f" },
+            "cs2": { "dir": "c" },
+            "jobs": [{
+                "id": "j", "demoPath": "x.dem",
+                "player": { "steamid": "76561198000000000", "name": "A", "slot": 1 },
+                "clips": [{ "id": "cl", "round": 1, "startTick": 10, "endTick": 20 }]
+            }]
+        });
+        let out = dispatch(
+            &state,
+            Request {
+                id: json!(3),
+                method: "record.start".into(),
+                params: valid,
+            },
+        );
+        let resp = out.response.expect("busy response");
+        assert_eq!(resp["error"]["code"], "busy");
+        // a concurrent assets.update or assets.check while busy returns busy immediately
+        let out = dispatch(
+            &state,
+            Request {
+                id: json!(4),
+                method: "assets.update".into(),
+                params: json!({ "asset": "ffmpeg" }),
+            },
+        );
+        let resp = out.response.expect("busy response");
+        assert_eq!(resp["error"]["code"], "busy");
+        let out = dispatch(
+            &state,
+            Request {
+                id: json!(5),
+                method: "assets.check".into(),
+                params: json!({ "asset": "ffmpeg" }),
+            },
+        );
+        let resp = out.response.expect("busy response");
+        assert_eq!(resp["error"]["code"], "busy");
+        state.release_asset_update();
+    }
+
+    #[test]
+    fn shutdown_active_emits_cancelled_terminal_event_and_is_idempotent() {
+        let state = AppState::new();
+        let gate = Gate::new(state.emitter.clone());
+        *state.active.lock().unwrap() = Some(ActiveRun {
+            run_id: "run-10".into(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            temp: Arc::new(Mutex::new(prep::TempCleanup::default())),
+            gate: gate.clone(),
+        });
+        shutdown_active(&state);
+        let st = gate.state.lock().unwrap();
+        assert!(st.closed);
+        let last = st.pending.last().expect("terminal event queued");
+        assert_eq!(last["event"], "record.cancelled");
+        assert_eq!(last["params"]["runId"], "run-10");
+        assert_eq!(last["params"]["message"], "shutdown requested");
+        let count = st.pending.len();
+        drop(st);
+        // second shutdown has nothing active and emits no extra event
+        shutdown_active(&state);
+        assert_eq!(gate.state.lock().unwrap().pending.len(), count);
     }
 }

@@ -198,7 +198,7 @@ fn ensure_boiler() -> Result<PathBuf, String> {
     if exe.exists() && dir.join("bin").join("steam_api64.dll").exists() { return Ok(exe); }
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let zip = dir.join("boiler.zip");
-    crate::rec::ffmpeg::download(BOILER_URL, &zip, &|_, _| {}).map_err(|e| t!("couldn't download boiler-writter: {e}", e))?;
+    crate::rec::asset_net::download(BOILER_URL, &zip, &|_, _| {}).map_err(|e| t!("couldn't download boiler-writter: {e}", e))?;
     if sha256(&zip).as_deref() != Some(BOILER_SHA256) {
         let _ = fs::remove_file(&zip);
         return Err(t!("the downloaded boiler-writter failed the checksum check").into());

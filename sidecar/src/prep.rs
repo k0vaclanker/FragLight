@@ -126,6 +126,11 @@ fn prepare_run_inner(
     }
     fs::create_dir_all(&parts_dir)
         .map_err(|e| format!("cannot create parts dir {}: {e}", parts_dir.display()))?;
+    let raw_dir = work_dir.join("raw");
+    if req.options.keep_raw && raw_dir.is_dir() {
+        fs::remove_dir_all(&raw_dir)
+            .map_err(|e| format!("cannot clear raw dir {}: {e}", raw_dir.display()))?;
+    }
 
     write_ffmpeg_ini(&hlae_dir, req.ffmpeg.path.trim())?;
 
@@ -162,20 +167,64 @@ fn prepare_run_inner(
         fs::create_dir_all(&tmp_dir)
             .map_err(|e| format!("cannot create {}: {e}", tmp_dir.display()))?;
         temp.dir = Some(tmp_dir.clone());
-        let filename = request::temp_demo_filename(&job.demo_path);
-        let target = tmp_dir.join(&filename);
-        if fs::symlink_metadata(&target).is_ok() {
-            let _ = fs::remove_file(&target);
+        // Run-owned filename: never delete or replace a pre-existing file at a deterministic path.
+        let base_name = request::temp_demo_filename_for_run(&job.demo_path, &req.run_id);
+        let base_stem = base_name.strip_suffix(".dem").unwrap_or(&base_name);
+        let mut created: Option<(String, PathBuf)> = None;
+        for attempt in 1..=64u32 {
+            let filename = if attempt == 1 {
+                base_name.clone()
+            } else {
+                format!("{base_stem}-{attempt}.dem")
+            };
+            let target = tmp_dir.join(&filename);
+            if fs::symlink_metadata(&target).is_ok() {
+                continue;
+            }
+            match fs::hard_link(&demo_path, &target) {
+                Ok(()) => {
+                    created = Some((filename, target));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => {
+                    let mut src = fs::File::open(&demo_path)
+                        .map_err(|e| format!("cannot open demo {}: {e}", demo_path.display()))?;
+                    let mut dst = match fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&target)
+                    {
+                        Ok(f) => f,
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => {
+                            return Err(format!(
+                                "cannot copy demo {} to {}: {e}",
+                                demo_path.display(),
+                                target.display()
+                            ));
+                        }
+                    };
+                    if let Err(e) = std::io::copy(&mut src, &mut dst) {
+                        let _ = fs::remove_file(&target);
+                        return Err(format!(
+                            "cannot copy demo {} to {}: {e}",
+                            demo_path.display(),
+                            target.display()
+                        ));
+                    }
+                    created = Some((filename, target));
+                    break;
+                }
+            }
         }
-        if fs::hard_link(&demo_path, &target).is_err() {
-            fs::copy(&demo_path, &target).map_err(|e| {
-                format!(
-                    "cannot copy demo {} to {}: {e}",
-                    demo_path.display(),
-                    target.display()
-                )
-            })?;
-        }
+        let Some((filename, target)) = created else {
+            return Err(format!(
+                "cannot find a free temporary demo path for {} in {} (owned files are never overwritten)",
+                job.demo_path.display(),
+                tmp_dir.display()
+            ));
+        };
         if created_seen.insert(target.clone()) {
             temp.files.push(target.clone());
         }
@@ -266,11 +315,12 @@ fn fallback_hud_keys(job: &mut Value, positions: &[usize], flat: usize) {
     }
 }
 
-// "As in game" HUD needs the patched HLAE hook; never download it. Degrade to full HUD with a warning.
+// "As in game" HUD needs the patched HLAE hook; never use the network for it. Degrade to full HUD with a warning.
 fn apply_pov_fallback(req: &RecordingRequest, job: &mut Value, warnings: &mut Vec<String>) {
-    if clipforge_core::rec::pov::available() {
-        return;
-    }
+    let reason = match clipforge_core::rec::pov::availability() {
+        Ok(_) => return,
+        Err(e) => e,
+    };
     let flat_count = req.jobs.iter().map(|j| j.clips.len()).sum::<usize>();
     let positions = flat_clip_positions(job, flat_count);
     let mut idx = 0usize;
@@ -279,7 +329,7 @@ fn apply_pov_fallback(req: &RecordingRequest, job: &mut Value, warnings: &mut Ve
             let pos = positions.get(idx).copied().unwrap_or(idx);
             if effective_hud(job, pos) == "game" {
                 warnings.push(format!(
-                    "job {} clip {}: hud \"game\" needs the patched HLAE hook with mirv_pov (pov/AfxHookSource2.dll); falling back to \"full\" HUD",
+                    "job {} clip {}: hud \"game\" needs the patched HLAE hook with mirv_pov (pov/AfxHookSource2.dll) ({reason}); falling back to \"full\" HUD",
                     rj.id, rc.id
                 ));
                 if let Some(clip) = clip_mut(job, pos) {
@@ -420,7 +470,7 @@ fn prepare_hud_frames(req: &RecordingRequest, job: &mut Value, warnings: &mut Ve
 }
 
 // Registers the packaged `pov/` hook next to the sidecar executable (core falls back to dev
-// `res/pov` when this is absent). Local-only; never downloads anything.
+// `res/pov` when this is absent). Local-only; never uses the network.
 pub fn configure_pov_dir() {
     if let Some(dir) = std::env::current_exe()
         .ok()
@@ -870,6 +920,70 @@ mod tests {
         assert_eq!(cam["fallback"], true);
         assert_eq!(cam["take"], "pov");
         assert!(cam["warnings"].as_array().is_some_and(|w| !w.is_empty()));
+        let _ = fs::remove_dir_all(&env.root);
+    }
+
+    #[test]
+    fn pov_hook_hash_mismatch_is_reported_unavailable_with_warning() {
+        let root = temp_root("pov-hash");
+        let bad = root.join("AfxHookSource2.dll");
+        fs::write(&bad, b"tampered").unwrap();
+        let err = clipforge_core::rec::pov::verify_hook_file(&bad).unwrap_err();
+        assert!(err.contains("doesn't match assets/PINS.json"), "{err}");
+        let st = clipforge_core::rec::pov::status_at(&bad);
+        assert!(!st.available);
+        assert!(st.path.is_none());
+        assert!(
+            st.warning
+                .as_deref()
+                .is_some_and(|w| w.contains("doesn't match"))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn existing_temp_demo_file_is_not_deleted_and_owned_copy_uses_alternate_name() {
+        let env = Env::new("temp-own");
+        let tmp_dir = env.csgo_dir.join("demolab_tmp");
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let foreign_name =
+            request::temp_demo_filename_for_run(&env.outside_demo.to_string_lossy(), "run-1");
+        let foreign = tmp_dir.join(&foreign_name);
+        fs::write(&foreign, b"foreign-run").unwrap();
+
+        let req: RecordingRequest = serde_json::from_value(env.request_json()).unwrap();
+        let mut prepared = prepare_run(&req).unwrap();
+        // foreign file is untouched
+        assert_eq!(fs::read_to_string(&foreign).unwrap(), "foreign-run");
+        // sidecar created a different run-owned copy (suffix -2) and tracks only its own path
+        assert_eq!(prepared.temp.files.len(), 1);
+        let owned = prepared.temp.files[0].clone();
+        assert_ne!(owned, foreign);
+        assert!(owned.is_file());
+        let outside_play = prepared
+            .clips
+            .iter()
+            .find(|c| c.clip_id == "clip-c")
+            .map(|_| {
+                prepared.job_json["clips"][2]["demo"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .unwrap();
+        assert!(
+            outside_play.starts_with("demolab_tmp/outside_demo-"),
+            "{outside_play}"
+        );
+        assert_ne!(
+            outside_play,
+            format!("demolab_tmp/{}", foreign_name.trim_end_matches(".dem"))
+        );
+
+        cleanup_temp(&mut prepared.temp);
+        assert!(!owned.exists());
+        assert!(foreign.exists());
+        assert!(tmp_dir.exists(), "dir with foreign file stays");
         let _ = fs::remove_dir_all(&env.root);
     }
 

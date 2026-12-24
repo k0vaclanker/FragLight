@@ -12,15 +12,8 @@
 use serde::Serialize;
 use std::{
     fs,
-    io::Read,
     path::{Path, PathBuf},
 };
-
-use crate::rec::ffmpeg::download;
-
-const RESHADE_URL: &str = "https://reshade.me/downloads/ReShade_Setup_6.4.1_Addon.exe";
-const ADDON_URL: &str = "https://github.com/advancedfx/ReShade_advancedfx/releases/download/v1.4.1/ReShade_advancedfx_1_4_1.zip";
-const SHADERS_URL: &str = "https://codeload.github.com/martymcmodding/qUINT/zip/refs/heads/master";
 
 pub fn own_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -42,105 +35,6 @@ fn has_addon(dir: &Path) -> bool {
 
 fn ready() -> bool {
     dll().exists() && has_addon(&own_dir()) && shaders_dir().join("qUINT_mxao.fx").exists()
-}
-
-// ---- zip without external tools: the ReShade installer is an exe with a zip at the end, tar doesn't always take it ----
-
-struct Entry { name: String, method: u16, comp: usize, local: usize }
-
-fn u16le(d: &[u8], i: usize) -> usize { u16::from_le_bytes([d[i], d[i + 1]]) as usize }
-fn u32le(d: &[u8], i: usize) -> usize { u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]) as usize }
-
-fn zip_entries(d: &[u8]) -> Result<Vec<Entry>, String> {
-    if d.len() < 22 { return Err(t!("empty archive").into()); }
-    // the end of central directory is searched from the end (a comment and the exe signature may follow it)
-    let min = d.len().saturating_sub(1 << 20);
-    let eocd = (min..=d.len() - 22).rev().find(|&i| &d[i..i + 4] == b"PK\x05\x06").ok_or(t!("not a zip"))?;
-    let n = u16le(d, eocd + 10);
-    let cd_size = u32le(d, eocd + 12);
-    let cd_off = u32le(d, eocd + 16);
-    // in a zip inside an exe all offsets are shifted by the exe's length
-    let cd_start = eocd.checked_sub(cd_size).ok_or(t!("broken zip"))?;
-    let shift = cd_start.saturating_sub(cd_off);
-    let mut p = cd_start;
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        if p + 46 > d.len() || &d[p..p + 4] != b"PK\x01\x02" { return Err(t!("broken zip directory").into()); }
-        let (nl, el, cl) = (u16le(d, p + 28), u16le(d, p + 30), u16le(d, p + 32));
-        out.push(Entry {
-            name: String::from_utf8_lossy(&d[p + 46..(p + 46 + nl).min(d.len())]).replace('\\', "/"),
-            method: u16le(d, p + 10) as u16,
-            comp: u32le(d, p + 20),
-            local: u32le(d, p + 42) + shift,
-        });
-        p += 46 + nl + el + cl;
-    }
-    Ok(out)
-}
-
-fn zip_read(d: &[u8], e: &Entry) -> Result<Vec<u8>, String> {
-    let l = e.local;
-        if l + 30 > d.len() || &d[l..l + 4] != b"PK\x03\x04" { return Err(t!("broken zip: {name}", name = e.name)); }
-    let start = l + 30 + u16le(d, l + 26) + u16le(d, l + 28);
-        let raw = d.get(start..start + e.comp).ok_or_else(|| t!("broken zip: {name}", name = e.name))?;
-    match e.method {
-        0 => Ok(raw.to_vec()),
-        8 => {
-            let mut v = Vec::new();
-            flate2::read::DeflateDecoder::new(raw).read_to_end(&mut v).map_err(|er| er.to_string())?;
-            Ok(v)
-        }
-            m => Err(t!("zip compression {m} is not supported ({name})", m, name = e.name)),
-    }
-}
-
-fn file_name(entry: &str) -> &str { entry.rsplit('/').next().unwrap_or(entry) }
-
-// ---- install ----
-
-fn fetch(tmp: &Path, url: &str, name: &str, on: &dyn Fn(f64, f64)) -> Result<Vec<u8>, String> {
-    let f = tmp.join(name);
-    download(url, &f, on).map_err(|e| t!("could not download {name}: {e}", name, e))?;
-    fs::read(&f).map_err(|e| e.to_string())
-}
-
-fn install(app: &super::host::Sink) -> Result<(), String> {
-    let dir = own_dir();
-    let tmp = dir.with_file_name("reshade_download");
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let step = |label: &'static str| move |done: f64, total: f64| { let _ = super::host::emit(&app, "reshade-progress", (label, done, total)); };
-
-    // 1. ReShade: ReShade64.dll from the installer → dxgi.dll
-    let setup = fetch(&tmp, RESHADE_URL, "reshade_setup.exe", &step("ReShade"))?;
-    let ents = zip_entries(&setup).map_err(|e| t!("ReShade installer: {e}", e))?;
-    let e = ents.iter().find(|e| file_name(&e.name).eq_ignore_ascii_case("ReShade64.dll")).ok_or(t!("the ReShade installer has no ReShade64.dll"))?;
-    fs::write(dll(), zip_read(&setup, e)?).map_err(|e| e.to_string())?;
-
-    // 2. HLAE addon: the 64-bit .addon from the x64 folder
-    let zip = fetch(&tmp, ADDON_URL, "advancedfx.zip", &step("ReShade_advancedfx"))?;
-    let ents = zip_entries(&zip)?;
-    let is_addon = |e: &&Entry| { let n = e.name.to_lowercase(); n.ends_with(".addon") || n.ends_with(".addon64") };
-    let e = ents.iter().filter(is_addon).find(|e| e.name.to_lowercase().contains("x64"))
-        .or_else(|| ents.iter().find(|e| e.name.to_lowercase().ends_with(".addon64")))
-        .ok_or(t!("the ReShade_advancedfx archive has no x64 addon"))?;
-    fs::write(dir.join(file_name(&e.name)), zip_read(&zip, e)?).map_err(|e| e.to_string())?;
-
-    // 3. qUINT shaders
-    let zip = fetch(&tmp, SHADERS_URL, "quint.zip", &step("qUINT"))?;
-    let tex = own_dir().join("reshade-shaders").join("Textures");
-    fs::create_dir_all(shaders_dir()).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&tex).map_err(|e| e.to_string())?;
-    for e in zip_entries(&zip)? {
-        let name = file_name(&e.name);
-        if name.is_empty() { continue; }
-        let to = if e.name.contains("/Shaders/") { shaders_dir() } else if e.name.contains("/Textures/") { tex.clone() } else { continue };
-        fs::write(to.join(name), zip_read(&zip, &e)?).map_err(|e| e.to_string())?;
-    }
-    let _ = fs::remove_dir_all(&tmp);
-    if !ready() { return Err(t!("ReShade did not download completely, try again").into()); }
-    Ok(())
 }
 
 // ---- settings ----
@@ -364,7 +258,7 @@ pub fn restore_video() {
 
 // before launching the game: everything's in place, settings written, MSAA off
 pub fn prepare(ultra: bool) -> Result<PathBuf, String> {
-    if !ready() { return Err(t!("ReShade for the Cinematic preset is not downloaded yet").into()); }
+    if !ready() { return Err(t!("ReShade for the Cinematic preset is not installed yet (automatic retrieval is disabled in this fork)").into()); }
     write_config(ultra)?;
     msaa_off();
     Ok(dll())
@@ -378,9 +272,12 @@ pub fn reshade_status() -> ReshadeStatus {
     ReshadeStatus { ready: ready(), msaa }
 }
 
-// Ok right away if ReShade with everything needed is there; otherwise downloads it (progress via
-// reshade-progress: [what, MB, total MB])
-pub fn ensure_reshade(app: super::host::Sink) -> Result<(), String> {
-    if ready() { return Ok(()); }
-    install(&app)
+// Local-only check: automatic unpinned ReShade retrieval is disabled in the fork. The files must
+// already exist under %LOCALAPPDATA%\clipforge\reshade (GUI feature out of scope for the sidecar).
+pub fn require_reshade(_app: super::host::Sink) -> Result<(), String> {
+    if ready() {
+        Ok(())
+    } else {
+        Err(t!("ReShade files are missing (automatic retrieval is disabled in this fork)").into())
+    }
 }

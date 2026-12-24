@@ -1,10 +1,8 @@
-// Music in a highlight: track tags and synced lyrics search (LRCLIB).
+// Music in a highlight: local audio analysis, tags and track metadata (no network).
 // Mixing the track in and drawing the lyrics happen in render.rs (post_filter / finish_take).
 use serde::Serialize;
 use std::path::Path;
 use std::process::Command;
-use std::thread;
-use std::time::Duration;
 
 #[derive(Serialize, Default)]
 pub struct TrackInfo {
@@ -95,7 +93,7 @@ pub fn locate_hlae(current: String) -> Option<String> {
         r"C:\Program Files (x86)\HLAE\HLAE.exe".to_string(),
         r"C:\Program Files\HLAE\HLAE.exe".to_string(),
     ];
-    // our own copy, downloaded by the app (hlae.rs)
+    // our own managed copy (hlae.rs)
     cands.push(crate::rec::hlae::own_dir().join("HLAE.exe").to_string_lossy().into_owned());
     for var in ["LOCALAPPDATA", "USERPROFILE"] {
         if let Ok(base) = std::env::var(var) {
@@ -163,32 +161,3 @@ fn clean_tag(v: &str) -> String {
     }
     s.trim().to_string()
 }
-
-// LRCLIB search. The server often answers "busy" (503 or JSON ServerOverload), so retry with a
-// growing pause. Returns the raw JSON array of candidates; the caller picks the best one by duration.
-// q is a free-text search (for when the exact artist + title search finds nothing).
-pub fn lyrics_search(artist: String, title: String, q: Option<String>) -> Result<String, String> {
-    let enc = |s: &str| s.bytes().map(|b| match b {
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-        _ => format!("%{b:02X}"),
-    }).collect::<String>();
-    let url = match q.filter(|q| !q.trim().is_empty()) {
-        Some(q) => format!("https://lrclib.net/api/search?q={}", enc(&q)),
-        None if artist.trim().is_empty() => format!("https://lrclib.net/api/search?track_name={}", enc(&title)),
-        None => format!("https://lrclib.net/api/search?track_name={}&artist_name={}", enc(&title), enc(&artist)),
-    };
-    let mut last = String::new();
-    for attempt in 0..7u64 {
-        if attempt > 0 { thread::sleep(Duration::from_millis(800 * attempt)); }
-        match ureq::get(&url).header("User-Agent", "clipforge (CS2 highlight renderer)").call() {
-            Ok(mut r) => {
-                let body = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
-                if body.trim_start().starts_with('[') { return Ok(body); }
-                last = if body.contains("ServerOverload") { t!("server overloaded").into() } else { body.chars().take(120).collect() };
-            }
-            Err(e) => last = e.to_string(),
-        }
-    }
-    Err(t!("LRCLIB isn't responding right now ({last}). Try \"Find lyrics\" again in a minute.", last))
-}
-

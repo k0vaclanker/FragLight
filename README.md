@@ -5,16 +5,25 @@
 ### CS2 demos in, highlight clips out.
 **A native Windows app written in pure Rust. No browser inside, no Electron, no WebView. 0% CPU while idle.**
 
-[Download](https://github.com/BeanDx/FragLight/releases/latest) · English · [Русский](README.ru.md)
+[Source](https://github.com/k0vaclanker/FragLight) · English · [Русский](README.ru.md)
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0c1016?style=for-the-badge&logo=windows&logoColor=2ee6c0)](#requirements)
-[![Release](https://img.shields.io/github/v/release/BeanDx/FragLight?style=for-the-badge&color=8b7cff&labelColor=0c1016)](https://github.com/BeanDx/FragLight/releases/latest)
 [![Native](https://img.shields.io/badge/100%25-native%20Rust-0c1016?style=for-the-badge&logo=rust&logoColor=f74c00)](#native-for-real)
 [![GPU](https://img.shields.io/badge/drawn%20on-wgpu-0c1016?style=for-the-badge&logo=vulkan&logoColor=ac162c)](#native-for-real)
 [![License](https://img.shields.io/badge/license-MIT-0c1016?style=for-the-badge&logoColor=2ee6c0)](LICENSE)
-[![Stars](https://img.shields.io/github/stars/BeanDx/FragLight?style=for-the-badge&color=f5c518&labelColor=0c1016)](https://github.com/BeanDx/FragLight/stargazers)
 
 </div>
+
+> **Fork note (`k0vaclanker/FragLight`):** detached fork maintained by `k0valik` for the DemoLab
+> recording-engine handoff. The headless recording sidecar lives in `sidecar/` (binary
+> `fraglight-engine`, Windows-build-only because `clipforge-core` has unconditional Windows
+> imports). Build it with `cargo build --release -p fraglight-engine`; CI runs sidecar clippy,
+> workspace tests and the sidecar build on Windows, with the Ubuntu job checking sidecar rustfmt
+> only. This fork has **no upstream release/auto-update path**: the inherited `BeanDx` self-updater
+> and automatic HLAE/FFmpeg/ReShade download/ensure helpers are disabled or local-only. During
+> recording the sidecar never touches the network; only explicit `assets.check`/`assets.update`
+> requests fetch pinned upstream assets (`assets/PINS.json`). The inherited GUI is otherwise
+> kept frozen/out of scope for the sidecar work.
 
 <br>
 
@@ -155,13 +164,18 @@ demoparser2 reads kills, damage, positions and rounds out of the demo. For 3D, S
 
 - Windows 10 or 11
 - [Counter-Strike 2](https://store.steampowered.com/app/730) from Steam
-- That's it. HLAE and ffmpeg are downloaded by the setup wizard if you don't have them
+- HLAE and ffmpeg supplied locally (the headless sidecar can explicitly check/update pinned
+  upstream assets via `assets.check`/`assets.update`; there is no background download/self-update).
+  Automatic HLAE/FFmpeg/ReShade download helpers in core are disabled/local-only in this fork.
 
-ReShade (~10 MB) and Source 2 Viewer CLI (~53 MB) get downloaded the first time you use the features that need them. Bodycam needs Unreal Engine 5.8 and a decent GPU.
+Source 2 Viewer CLI (~53 MB) is still fetched by the inherited GUI features that need it; Bodycam
+needs Unreal Engine 5.8 and a decent GPU. ReShade files must already be installed manually.
 
 ## Getting started
 
-Grab `FragLight_x.y.z_x64-setup.exe` from [Releases](https://github.com/BeanDx/FragLight/releases) and run it. If you already have FragLight 0.11 or newer, it updates by itself and keeps all your settings, demos and history.
+This fork does not publish or consume upstream `BeanDx` releases and has no self-update. Build
+from source below (sidecar: `cargo build --release -p fraglight-engine`); inherited GUI flows are
+out of scope for the recording-engine handoff.
 
 1. Go through the setup wizard (it's in Settings later too).
 2. Drop a `.dem` on the window, or press **open** next to a match on Home.
@@ -174,15 +188,18 @@ Grab `FragLight_x.y.z_x64-setup.exe` from [Releases](https://github.com/BeanDx/F
 You need [Rust](https://rustup.rs) stable with the Visual Studio C++ build tools, and [Node.js](https://nodejs.org) 18+ for the demo parser scripts.
 
 ```bash
-git clone https://github.com/BeanDx/FragLight.git
+git clone https://github.com/k0vaclanker/FragLight.git
 cd FragLight
 npm install
 cargo run --release
+# headless recording sidecar (Windows build):
+cargo build --release -p fraglight-engine
 ```
 
-`npm run parser` assembles the bundled Node.js parser, then `npm run release` builds the signed installer.
+`npm run parser` assembles the bundled Node.js parser. This fork's recording-engine work is the
+Windows-only sidecar; upstream release/self-update tooling is disabled.
 
-The old Tauri + React version lives in the [`tauri-legacy`](https://github.com/BeanDx/FragLight/tree/tauri-legacy) branch.
+The old Tauri + React version lives in the upstream [`tauri-legacy`](https://github.com/BeanDx/FragLight/tree/tauri-legacy) branch.
 
 ## FAQ
 
@@ -249,7 +266,7 @@ CS2 demos from FACEIT, Valve matchmaking and Premier, and SourceTV demos from co
 
 ## Roadmap
 
-- [x] Installer and auto-updates
+- [ ] Installer and auto-updates (upstream self-update disabled in this fork)
 - [x] Setup wizard
 - [x] One video from several demos
 - [x] 3D preview and the whole match in 3D
@@ -260,7 +277,7 @@ CS2 demos from FACEIT, Valve matchmaking and Premier, and SourceTV demos from co
 - [ ] Kill tags in the video (WALLBANG, 1v3 CLUTCH)
 - [ ] Trim and export presets for TikTok and Discord
 
-I make FragLight on my own. Found a bug or want something added? Open an [issue](https://github.com/BeanDx/FragLight/issues).
+I make FragLight on my own. Found a bug or want something added? Open an [issue](https://github.com/k0vaclanker/FragLight/issues).
 
 ## License
 

@@ -221,11 +221,11 @@ impl App {
             });
             let hlae = match keep_hlae {
                 Some(p) => Ok(p),
-                None => clipforge_core::rec::hlae::ensure_hlae(sink.clone(), current),
+                None => clipforge_core::rec::hlae::resolve_hlae(current),
             };
             push(EEv::Hlae(hlae.clone()));
             let ff = match hlae {
-                Ok(h) => clipforge_core::rec::ffmpeg::ensure_ffmpeg(sink, h),
+                Ok(h) => clipforge_core::rec::ffmpeg::resolve_ffmpeg(h),
                 Err(_) => Err(t!("needs HLAE first").into()),
             };
             push(EEv::Ff(ff));

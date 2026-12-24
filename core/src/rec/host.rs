@@ -13,7 +13,7 @@ pub enum Ev {
     Toast(super::toast::ToastData),
     /// short notification (game crash and the like)
     Note(super::toast::ToastNote),
-    /// download: what, MB done, MB total (0 when unknown)
+    /// transfer: what, MB done, MB total (0 when unknown)
     Download(String, f64, f64),
 }
 

@@ -1,10 +1,9 @@
 // Where to get ffmpeg. HLAE records through ffmpeg but doesn't ship it: the HLAE installer puts it
 // elsewhere (path in HLAE\ffmpeg\ffmpeg.ini) or into HLAE\ffmpeg\bin, and the zip version has none.
 // Order: path from ffmpeg.ini → HLAE\ffmpeg\bin → our own copy in %LOCALAPPDATA%\clipforge\ffmpeg
-// (downloaded automatically, no need to write to HLAE in Program Files).
+// (installed explicitly via assets.update; no automatic network retrieval in the fork).
 use serde::Serialize;
 use std::fs;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -48,7 +47,7 @@ fn own() -> Option<PathBuf> {
 }
 
 // Sidecar/headless mode supplies an explicit ffmpeg path; it always wins over discovery and never
-// triggers a download. GUI builds leave this unset.
+// triggers network access. GUI builds leave this unset.
 static EXPLICIT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
 pub fn set_explicit_path(path: Option<PathBuf>) {
@@ -68,7 +67,7 @@ pub fn find(hlae: &str) -> Option<PathBuf> {
 }
 
 // ffmpeg from an installed HLAE: we moved to our own HLAE copy (its zip has no ffmpeg),
-// but an older install already has one, so don't download it twice
+// but an older install already has one, so don't copy it twice
 fn installed() -> Option<PathBuf> {
     [r"C:\Program Files (x86)\HLAE", r"C:\Program Files\HLAE"].iter().find_map(|d| hlae_bin(Path::new(d)))
 }
@@ -113,66 +112,7 @@ pub fn ffmpeg_status(hlae: String) -> FfmpegStatus {
     FfmpegStatus { path: path.map(|p| p.to_string_lossy().into_owned()), source: source.map(String::from) }
 }
 
-// Windows ffmpeg builds with stable links: gyan.dev (essentials), BtbN as a fallback (the one
-// the HLAE installer uses)
-const SOURCES: [&str; 2] = [
-    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
-];
-
-pub(crate) fn download(url: &str, dst: &Path, on: &dyn Fn(f64, f64)) -> Result<(), String> {
-    let mut resp = ureq::get(url).call().map_err(|e| e.to_string())?;
-    let total: u64 = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0);
-    let mut body = resp.body_mut().with_config().limit(1 << 31).reader();
-    let mut f = fs::File::create(dst).map_err(|e| e.to_string())?;
-    let (mut buf, mut done, mut last) = (vec![0u8; 1 << 16], 0u64, 0u64);
-    loop {
-        let n = body.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 { break; }
-        f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-        done += n as u64;
-        if done - last > 1 << 20 {
-            last = done;
-            on(done as f64 / 1048576.0, total as f64 / 1048576.0);
-        }
-    }
-    Ok(())
-}
-
-fn find_exe(dir: &Path) -> Option<PathBuf> {
-    for e in fs::read_dir(dir).ok()?.flatten() {
-        let p = e.path();
-        if p.is_dir() { if let Some(f) = find_exe(&p) { return Some(f); } }
-        else if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("ffmpeg.exe")) { return Some(p); }
-    }
-    None
-}
-
-fn fetch(dir: &Path, on: &dyn Fn(f64, f64)) -> Result<PathBuf, String> {
-    let tmp = dir.join("download");
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    let zip = tmp.join("ffmpeg.zip");
-    let mut err = String::new();
-    for url in SOURCES {
-        if let Err(e) = download(url, &zip, on) { err = e; continue; }
-        // tar on Windows 10+ unpacks zip too
-        let mut cmd = Command::new("tar");
-        cmd.arg("-xf").arg(&zip).arg("-C").arg(&tmp);
-        no_window(&mut cmd);
-        if !cmd.status().map(|s| s.success()).unwrap_or(false) { err = t!("could not unpack ffmpeg").into(); continue; }
-        if let Some(exe) = find_exe(&tmp) {
-            fs::copy(&exe, dir.join("ffmpeg.exe")).map_err(|e| e.to_string())?;
-            let _ = fs::remove_dir_all(&tmp);
-            return Ok(dir.join("ffmpeg.exe"));
-        }
-        err = t!("no ffmpeg.exe in the archive").into();
-    }
-    let _ = fs::remove_dir_all(&tmp);
-    Err(t!("could not download ffmpeg: {err}", err))
-}
-
-// ffmpeg that actually starts: the file existing isn't enough (a broken download, an antivirus
+// ffmpeg that actually starts: the file existing isn't enough (a broken file, an antivirus
 // that blanked it, a blocked file); that was how "CreateProcessW" in the game came about
 pub fn works(p: &Path) -> bool {
     let mut cmd = Command::new(p);
@@ -181,9 +121,9 @@ pub fn works(p: &Path) -> bool {
     cmd.output().map(|o| o.status.success() && o.stdout.starts_with(b"ffmpeg")).unwrap_or(false)
 }
 
-// Returns the ffmpeg path, downloading our own copy if there's none or it doesn't start
-// (progress in MB via ffmpeg-progress)
-pub fn ensure_ffmpeg(app: super::host::Sink, hlae: String) -> Result<String, String> {
+// Resolves an existing usable ffmpeg without any network access (automatic unpinned retrieval
+// are disabled in this fork; explicit updates go through the sidecar `assets.update` path).
+pub fn resolve_ffmpeg(hlae: String) -> Result<String, String> {
     let hdir = hlae_dir(&hlae);
     let own_hlae = hdir.clone().filter(|d| same_dir(d, &crate::rec::hlae::own_dir()));
     let candidates = [
@@ -222,23 +162,10 @@ pub fn ensure_ffmpeg(app: super::host::Sink, hlae: String) -> Result<String, Str
         }
         return Ok(src.to_string_lossy().into_owned());
     }
-    let on = |done: f64, total: f64| { let _ = super::host::emit(&app, "ffmpeg-progress", (done, total)); };
-    // HLAE we downloaded ourselves lives in the user folder, so ffmpeg goes straight into its
-    // ffmpeg\bin where HLAE finds it on its own; otherwise into our folder
-    let dir = match own_hlae {
-        Some(d) => d.join("ffmpeg").join("bin"),
-        None => own_dir(),
-    };
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    // a broken ffmpeg.exe in the way gets replaced by the download
-    let _ = fs::remove_file(dir.join("ffmpeg.exe"));
-    let p = fetch(&dir, &on)?;
-    if !works(&p) {
-        return Err(t!("ffmpeg downloaded but doesn't start: {path}. An antivirus may be blocking it, add the folder to its exclusions", path = p.display()));
-    }
-    Ok(p.to_string_lossy().into_owned())
+    Err(format!(
+        "no usable ffmpeg found next to HLAE or in the managed root (automatic retrieval is disabled; use assets.update in the sidecar or place ffmpeg manually): {hlae}"
+    ))
 }
-
 
 #[cfg(test)]
 mod tests {

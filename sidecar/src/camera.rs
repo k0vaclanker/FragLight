@@ -1,6 +1,6 @@
 //! Slice 4B camera request parsing and deterministic `mirv_campath` planning.
 //!
-//! Everything here is pure with respect to the demo/request data: no network, no downloads, no
+//! Everything here is pure with respect to the demo/request data: no network, no transfers, no
 //! map-export helpers. The only optional filesystem probe is the caller-supplied `geometryPath`
 //! readability check (no mesh collision/occlusion filtering yet; documented in the sidecar README).
 //! Invalid/missing camera anchor data never fails the run: it resolves to POV-only metadata with a
@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-pub const CAMERA_MODES: [&str; 6] = ["orbit", "pan", "zoom", "static", "chase", "post-zoom"];
+pub const CAMERA_MODES: [&str; 5] = ["orbit", "pan", "zoom", "static", "chase"];
 pub const CAMERA_ANCHORS: [&str; 6] = [
     "last-kill",
     "victim-death",
@@ -35,7 +35,6 @@ pub enum CameraMode {
     Zoom,
     Static,
     Chase,
-    PostZoom,
 }
 
 impl CameraMode {
@@ -46,7 +45,6 @@ impl CameraMode {
             "zoom" => Some(CameraMode::Zoom),
             "static" => Some(CameraMode::Static),
             "chase" => Some(CameraMode::Chase),
-            "post-zoom" => Some(CameraMode::PostZoom),
             _ => None,
         }
     }
@@ -58,7 +56,6 @@ impl CameraMode {
             CameraMode::Zoom => "zoom",
             CameraMode::Static => "static",
             CameraMode::Chase => "chase",
-            CameraMode::PostZoom => "post-zoom",
         }
     }
 }
@@ -313,7 +310,9 @@ pub struct CameraAnchors {
     pub version: u32,
     pub anchor: AnchorInfo,
     pub round: Option<RoundBounds>,
-    pub game_time_offset: f64,
+    /// Required: derived as `game_time(anchorTick) - anchorTick / tickrate`. Missing/null must
+    /// fail soft to POV instead of silently becoming demo time 0.0 (H1).
+    pub game_time_offset: Option<f64>,
     pub step_ticks: u32,
     pub players: Vec<PlayerTrack>,
     pub geometry_path: Option<String>,
@@ -537,8 +536,8 @@ pub fn parse_camera_anchors(raw: &Value) -> Result<CameraAnchors, String> {
         Some(_) => return Err("cameraAnchors.round must be an object".to_string()),
     };
     let game_time_offset = match map.get("gameTimeOffset") {
-        None | Some(Value::Null) => 0.0,
-        Some(value) => finite_number(value, "cameraAnchors.gameTimeOffset")?,
+        None | Some(Value::Null) => None,
+        Some(value) => Some(finite_number(value, "cameraAnchors.gameTimeOffset")?),
     };
     let step_ticks = match map.get("stepTicks") {
         None | Some(Value::Null) => 2,
@@ -647,7 +646,7 @@ fn probe_geometry_path(path: Option<&str>) -> (bool, Option<String>) {
         return (
             false,
             Some(format!(
-                "camera geometryPath not found: {raw}; continuing without collision checks (never downloaded)"
+                "camera geometryPath not found: {raw}; continuing without collision checks (never transferred)"
             )),
         );
     }
@@ -873,6 +872,34 @@ impl FocusSource<'_> {
         }
     }
 
+    fn coverage_gap(&self, start: u32, end: u32, tickrate: u32) -> Option<String> {
+        let tolerance = ((tickrate.max(1) as f64) * 0.1).round().max(2.0) as u32;
+        let check = |track: &PlayerTrack, label: &str| -> Option<String> {
+            let first = track.samples.first()?.tick;
+            let last = track.samples.last()?.tick;
+            if first > start.saturating_add(tolerance) || last.saturating_add(tolerance) < end {
+                Some(format!(
+                    "{label} track samples cover [{first}, {last}] but the camera window is [{start}, {end}]"
+                ))
+            } else {
+                None
+            }
+        };
+        match self {
+            FocusSource::Player { track, role } => {
+                let label = match role {
+                    Role::Victim => "victim",
+                    Role::Killer => "killer",
+                    Role::Pov => "pov",
+                };
+                check(track, label)
+            }
+            FocusSource::World { victim, killer } => victim
+                .and_then(|t| check(t, "victim"))
+                .or_else(|| killer.and_then(|t| check(t, "killer"))),
+        }
+    }
+
     fn yaw_at(&self, tick: f64) -> Option<f64> {
         match self {
             FocusSource::Player { track, .. } => sample_at(track, tick).map(|s| s.yaw),
@@ -1034,9 +1061,16 @@ fn resolve_anchor_tick(
             .ok_or_else(|| "camera anchor needs anchor.killTick (or clip killTicks)".to_string()),
         AnchorKind::TargetDeath => match focus {
             FocusSource::Player { track, role } => match role {
-                Role::Victim => kill_tick.ok_or_else(|| {
-                    "camera target-death anchor needs anchor.killTick for the victim".to_string()
-                }),
+                Role::Victim => {
+                    if let Some(tick) = kill_tick {
+                        Ok(tick)
+                    } else {
+                        let from = anchors.anchor.kill_tick.or(ctx.last_kill_tick).unwrap_or(0);
+                        death_tick(track, from).ok_or_else(|| {
+                            "camera target-death anchor found no killTick and no alive->dead transition for the victim track".to_string()
+                        })
+                    }
+                }
                 Role::Killer | Role::Pov => {
                     let from = anchors.anchor.kill_tick.or(ctx.last_kill_tick).unwrap_or(0);
                     death_tick(track, from).ok_or_else(|| {
@@ -1077,15 +1111,12 @@ fn look_at(cam: V3, focus: V3) -> (f64, f64) {
 
 fn build_camera_xml(
     spec: &CameraSpec,
-    anchors: &CameraAnchors,
     focus: &FocusSource<'_>,
     start: u32,
     end: u32,
     tickrate: u32,
+    game_time_offset: f64,
 ) -> Result<String, String> {
-    if spec.mode == CameraMode::PostZoom {
-        return Err("post-zoom has no in-engine camera path".into());
-    }
     let tr = tickrate.max(1) as f64;
     let start_f = start as f64;
     let (start_base, static_focus) = focus
@@ -1178,12 +1209,9 @@ fn build_camera_xml(
                 let (yaw, pitch) = look_at(cam, focus_pt);
                 (cam, yaw, pitch)
             }
-            CameraMode::PostZoom => {
-                return Err("post-zoom has no in-engine camera path".into());
-            }
         };
         let fov = spec.fov_start + (spec.fov_end - spec.fov_start) * e;
-        let time = anchors.game_time_offset + tick_f / tr;
+        let time = game_time_offset + tick_f / tr;
         body.push_str(&format!(
             "<p t=\"{:.5}\" x=\"{:.2}\" y=\"{:.2}\" z=\"{:.2}\" fov=\"{:.2}\" rx=\"0\" ry=\"{:.3}\" rz=\"{:.3}\"/>\n",
             clean(time),
@@ -1207,16 +1235,6 @@ pub fn plan_clip_camera(
     anchors_raw: Option<&Value>,
     ctx: &CameraCtx<'_>,
 ) -> CameraPlan {
-    if spec.mode == CameraMode::PostZoom {
-        let mut metadata = base_metadata(spec);
-        metadata.take = "post-zoom".to_string();
-        metadata.plan_hash = plan_hash_string(spec, None, None, None, None, &[]);
-        return CameraPlan {
-            metadata,
-            insert: None,
-            warnings: Vec::new(),
-        };
-    }
     let Some(raw) = anchors_raw else {
         return fallback_plan(
             spec,
@@ -1241,6 +1259,18 @@ pub fn plan_clip_camera(
                 format!("invalid camera anchors ({e}); falling back to POV"),
             );
         }
+    };
+    let Some(game_time_offset) = anchors.game_time_offset else {
+        return fallback_plan(
+            spec,
+            None,
+            None,
+            None,
+            false,
+            Vec::new(),
+            "cameraAnchors.gameTimeOffset is missing/null (game_time unavailable); falling back to POV"
+                .to_string(),
+        );
     };
     let (geometry_used, geometry_warning) = probe_geometry_path(anchors.geometry_path.as_deref());
     let mut warnings = Vec::new();
@@ -1320,7 +1350,18 @@ pub fn plan_clip_camera(
             ),
         );
     }
-    let xml = match build_camera_xml(spec, &anchors, &focus, start, end, tickrate) {
+    if let Some(gap) = focus.coverage_gap(start, end, tickrate) {
+        return fallback_plan(
+            spec,
+            Some(anchor_tick),
+            window,
+            Some(role_label),
+            geometry_used,
+            warnings,
+            format!("camera samples do not cover the camera window ({gap}); falling back to POV"),
+        );
+    }
+    let xml = match build_camera_xml(spec, &focus, start, end, tickrate, game_time_offset) {
         Ok(xml) => xml,
         Err(e) => {
             return fallback_plan(
@@ -1522,7 +1563,7 @@ mod tests {
         assert_eq!(anchors.anchor.kill_tick, Some(1500));
         assert_eq!(anchors.anchor.victim_slot, Some(5));
         assert_eq!(anchors.round.as_ref().unwrap().next_start_tick, Some(3000));
-        assert_eq!(anchors.game_time_offset, 12.5);
+        assert_eq!(anchors.game_time_offset, Some(12.5));
         assert_eq!(anchors.step_ticks, 2);
         assert_eq!(anchors.players.len(), 3);
         assert_eq!(anchors.players[0].samples[0].duck, 1.0);
@@ -1558,7 +1599,10 @@ mod tests {
         );
         let mut raw = base_anchors();
         raw["gameTimeOffset"] = json!(null);
-        assert_eq!(parse_camera_anchors(&raw).unwrap().game_time_offset, 0.0);
+        assert_eq!(parse_camera_anchors(&raw).unwrap().game_time_offset, None);
+        let mut raw = base_anchors();
+        raw.as_object_mut().unwrap().remove("gameTimeOffset");
+        assert_eq!(parse_camera_anchors(&raw).unwrap().game_time_offset, None);
         let mut raw = base_anchors();
         // duplicate/backwards tick: not monotonic
         raw["players"][0]["samples"][1][0] = json!(900);
@@ -1836,14 +1880,103 @@ mod tests {
         assert!(short_plan.metadata.fallback);
         assert!(short_plan.insert.is_none());
         assert!(short_plan.warnings.iter().any(|w| w.contains("too short")));
-        // empty path (post-zoom) needs no anchors and never falls back
-        let post = spec_from(json!({ "mode": "post-zoom" }));
-        let post_plan = plan_clip_camera(&post, None, &ctx());
-        assert!(!post_plan.metadata.used);
-        assert!(!post_plan.metadata.fallback);
-        assert_eq!(post_plan.metadata.take, "post-zoom");
-        assert!(post_plan.insert.is_none());
-        assert!(post_plan.warnings.is_empty());
+        // post-zoom was deferred and is not an accepted camera mode (unknown => POV-only parity)
+        assert!(parse_camera(Some(&json!({ "camera": { "mode": "post-zoom" } }))).is_none());
+    }
+
+    #[test]
+    fn missing_or_null_game_time_offset_fails_soft_to_pov() {
+        let spec = spec_from(json!({
+            "mode": "orbit", "anchor": "last-kill", "target": "victim",
+            "startDelaySec": 0.0, "durationSec": 1.0
+        }));
+        for mutate in [None, Some(Value::Null)] {
+            let mut raw = base_anchors();
+            match mutate {
+                None => {
+                    raw.as_object_mut().unwrap().remove("gameTimeOffset");
+                }
+                Some(v) => raw["gameTimeOffset"] = v,
+            }
+            let plan = plan_clip_camera(&spec, Some(&raw), &ctx());
+            assert!(
+                !plan.metadata.used,
+                "must not plan timed campath without offset"
+            );
+            assert!(plan.metadata.fallback);
+            assert_eq!(plan.metadata.take, "pov");
+            assert!(plan.insert.is_none());
+            assert!(
+                plan.warnings
+                    .iter()
+                    .any(|w| w.contains("gameTimeOffset") && w.contains("falling back to POV")),
+                "{:?}",
+                plan.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn target_death_victim_uses_track_death_when_kill_tick_is_absent() {
+        let mut raw = base_anchors();
+        raw["anchor"]["killTick"] = Value::Null;
+        let mut ctx = ctx();
+        ctx.last_kill_tick = None;
+        let spec = spec_from(json!({
+            "mode": "orbit", "anchor": "target-death", "target": "victim",
+            "startDelaySec": 0.0, "durationSec": 1.0, "pushIn": 1.0
+        }));
+        let plan = plan_clip_camera(&spec, Some(&raw), &ctx);
+        assert!(plan.metadata.used, "{:?}", plan.warnings);
+        // base_anchors victim samples switch alive at 1508(true) -> 1510(false)
+        assert_eq!(plan.metadata.anchor_tick, Some(1510));
+        assert!(plan.insert.is_some());
+
+        // no kill tick and no alive->dead transition: fail soft to POV with a warning
+        let mut alive_only = raw.clone();
+        for sample in alive_only["players"][0]["samples"].as_array_mut().unwrap() {
+            sample[6] = json!(true);
+        }
+        let plan = plan_clip_camera(&spec, Some(&alive_only), &ctx);
+        assert!(plan.metadata.fallback);
+        assert!(plan.insert.is_none());
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("target-death") && w.contains("victim")),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[test]
+    fn camera_track_samples_must_cover_window_or_fall_back_to_pov() {
+        let spec = spec_from(json!({
+            "mode": "orbit", "anchor": "last-kill", "target": "victim",
+            "startDelaySec": 0.0, "durationSec": 1.0, "pushIn": 1.0
+        }));
+        let mut raw = base_anchors();
+        // victim track ends at tick 1400, before the 1500..1564 camera window
+        let kept: Vec<Value> = raw["players"][0]["samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s[0].as_u64().unwrap() <= 1400)
+            .cloned()
+            .collect();
+        raw["players"][0]["samples"] = Value::Array(kept);
+        let plan = plan_clip_camera(&spec, Some(&raw), &ctx());
+        assert!(!plan.metadata.used);
+        assert!(plan.metadata.fallback);
+        assert_eq!(plan.metadata.take, "pov");
+        assert!(plan.insert.is_none());
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("do not cover the camera window")),
+            "{:?}",
+            plan.warnings
+        );
     }
 
     #[test]

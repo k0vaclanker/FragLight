@@ -12,6 +12,11 @@ cargo build --release -p fraglight-engine
 The binary is `fraglight-engine` (`sidecar/src/main.rs`) and the package is a workspace member
 (`sidecar/Cargo.toml`). It depends only on `clipforge-core`, `serde` and `serde_json`.
 
+**Windows-build-only:** the workspace (`clipforge-core` + sidecar) has unconditional Windows
+imports (`windows_sys` in core/app), so the fork engine compiles, tests and runs on Windows; the
+Ubuntu CI job only enforces `cargo fmt -p fraglight-engine -- --check`. Linux remains the
+development/validation host for DemoLab's pure JS/fake-sidecar tests, not for compiling core.
+
 ## No hidden network / pinned assets
 
 The recording path (`record.start`, `record.cancel`, `shutdown`) **never** downloads, updates or
@@ -34,8 +39,17 @@ The sidecar uses only the supplied paths. Demo paths inside `csgoDir` are passed
 
 Only the explicit `assets.check` / `assets.update` methods described below may use the network
 (and `assets.status` is local-only). This is enforced by a static source test in `main.rs`: the
-record modules/path have no download/ensure/HTTP strings and the record start/cancel/shutdown code
-never references the asset module; core's `rec::render` never calls ensure/download/asset code.
+sidecar non-asset modules and core record-reachable modules (`render`, `pov`, `music`, `ffmpeg`,
+`hlae`, `reshade`, etc.) contain no `ureq`/`reqwest`/`http(s)://`/`ensure_*`/`fetch`/`download`
+tokens or `asset_net` calls; network code lives only in `core/src/rec/asset_net.rs` + explicit
+`assets.rs`/sidecar `assets.rs`. The record start/cancel/shutdown code never references the asset
+module. The guard also checks child processes in the record path isolate stdout from protocol stdout
+(`quiet_status()` / piped or null stdio), never letting a child write to the sidecar's JSON stdout.
+
+Fork network posture: the inherited upstream `BeanDx` self-updater is disabled (no update check or
+self-install), and automatic HLAE/FFmpeg/ReShade download/ensure paths in core are disabled or
+local-only. The inherited GUI is out of scope for this sidecar/fork slice; explicit `assets.*` is
+the only sidecar network path.
 
 ## Explicit asset management (`assets.*`, Slice 5)
 
@@ -87,6 +101,7 @@ Status shape (`assets.status`):
   "pov": {
     "available": true,
     "path": "C:\\Users\\me\\AppData\\Local\\clipforge\\pov\\AfxHookSource2.dll"
+    // "warning": "..." only when a present hook fails the pinned SHA-256 check
   }
 }
 ```
@@ -100,7 +115,10 @@ Status shape (`assets.status`):
 - `pov` reports the patched `mirv_pov` hook availability from `pov/` next to the sidecar executable
   or the dev `res/pov` folder; it never downloads. The hook is shipped with the sidecar/FragLight
   repo (`res/pov/AfxHookSource2.dll`, pinned SHA-256 in `assets/PINS.json` and `res/pov/README.md`),
-  not fetched from a third party.
+  not fetched from a third party. At runtime `status`/`prepare`/availability verify the file's
+  SHA-256 against that pin: a missing or mismatched hook is unavailable (`available:false`) with an
+  optional `warning` string in status and a `record.warning` + fallback from `hud:"game"` to
+  `"full"` HUD instead of loading an unverified DLL.
 
 Check shape (`assets.check`): `{ "hlae": { ... }, "ffmpeg": { ... } }` for `all`, or only the
 requested key for a single asset. Each entry has `{ current, latest, updateAvailable, url,
@@ -123,6 +141,16 @@ sha256?, size?, verifiedBy?, error? }`.
 
 Update behavior (`assets.update`):
 
+- **Busy guards:** while a recording run is active `assets.update` (and `assets.check`) return
+  `code:"busy"`; a concurrent `assets.update` also returns `busy`. `record.start` returns `busy`
+  while an asset update is in progress. `assets.status` remains local and allowed.
+- **Non-blocking worker:** an accepted `assets.update` runs on a background worker thread so the
+  stdin protocol loop stays responsive (`hello`/`status`/`shutdown` can be answered while a
+  download/extract runs). `shutdown` or closing stdin ends the process and aborts an in-flight
+  update (partial `<dir>.download` temp folders are cleaned at the start of the next update). The
+  update response is emitted by the worker when finished (logged/progress events may precede it).
+  Network requests have bounded timeouts (10 s HLAE release lookup; 15 s connect / 60 s body read
+  stall / 900 s global for downloads).
 - Downloads only from the verified upstream URL into a temporary sibling folder, checks exact
   archive size and SHA-256 before unpacking (mismatch deletes the temp copy and fails), unpacks,
   validates required files (`HLAE.exe` + `x64/AfxHookSource2.dll`, optional changelog tag match;
@@ -135,10 +163,13 @@ Update behavior (`assets.update`):
   a FragLight release. A CS2 update breaking HLAE is fixed by running `assets.update` for `hlae`
   to pull the latest official release once it has a verifiable digest.
 - Up-to-date assets are skipped unless `force: true`; the result is the final status plus
-  `updated: ["hlae"|"ffmpeg"]`, `skipped: [...]` and a `managed` summary of the managed paths.
-  Errors return `{ ok: false, error: { code: "asset_update_failed", message } }` and never leave a
-  half-installed asset.
-- Progress events are emitted live on stdout (protocol-only) during the synchronous call:
+  `updated: ["hlae"|"ffmpeg"]`, `skipped: [...]`, optional `failed: [{ asset, error }]` and a
+  `managed` summary of the managed paths. A single-asset failure or an `"all"` update where nothing
+  succeeded returns `{ ok: false, error: { code: "asset_update_failed", message } }`; a partial
+  `"all"` failure (for example HLAE updated, FFmpeg failed) returns `ok:true` with the successful
+  asset in `updated`/`skipped` and the failed entry in `failed` (never losing progress), plus
+  `assets.log` error lines. Per-asset swaps remain atomic (never a half-installed asset).
+- Progress events are emitted live on stdout (protocol-only) during the update:
   `{"event":"assets.progress","params":{"asset":"hlae","step":"download","done":123,"total":456,"progress":0.27}}`
   (`done`/`total` bytes, `progress` clamped 0..1; steps include `check`, `download`, `verify`,
   `extract`, `verify_executable`, `install`, `complete`, `error`), plus optional
@@ -172,7 +203,9 @@ Responses:
 ```
 
 Error codes: `invalid_json`, `invalid_request`, `unknown_method`, `busy`, `start_failed`,
-`asset_update_failed`, `assets_failed`.
+`asset_update_failed`, `assets_failed`. `assets.update`/`assets.check` return `busy` during an
+active recording / concurrent update; `record.start` returns `busy` during an active run or asset
+update.
 
 `record.start` validates the `RecordingRequest` schema and supplied paths, creates the work dir
 (`workDir/parts` cleared for a fresh run), writes `hlae.dir/ffmpeg/ffmpeg.ini`, prepares demo links
@@ -184,14 +217,17 @@ Async events have no `id`:
 
 ```json
 {"event":"record.log","params":{"runId":"r1","message":"render started: 3 clip(s)"}}
-{"event":"record.progress","params":{"runId":"r1","progress":0.42}}
+{"event":"record.progress","params":{"runId":"r1","step":"Recording 1/3: Round 7 (clip-a)","progress":0.42,"clipIndex":0}}
 {"event":"record.warning","params":{"runId":"r1","message":"..."}}
 {"event":"record.error","params":{"runId":"r1","message":"...","cancelled":false}}
 {"event":"record.cancelled","params":{"runId":"r1","message":"render stopped"}}
 {"event":"record.done","params":{"runId":"r1","clips":[{"jobId":"job-1","clipId":"clip-1","index":0,"file":"/abs/work/parts/part_00.mp4"}],"warnings":[]}}
 ```
 
-- Progress is normalized from the core's 0..100 scale to 0..1.
+- Progress is normalized from the core's 0..100 scale to 0..1 and includes `step` (synthetic
+  clip label from the progress position) and `clipIndex` (request-flat clip index) as documented
+  in DemoLab's contract. Backwards-compatible extra fields are additive; consumers may ignore
+  `step`/`clipIndex` if they only use `progress`.
 - Exactly one terminal event is emitted: `record.done`, `record.error` or `record.cancelled`.
   Events are never emitted after the terminal event; events produced during the synchronous start
   call are queued and flushed after the `record.start` response.
@@ -206,7 +242,10 @@ Async events have no `id`:
   `render stopped` error while cancelling is mapped to `record.cancelled`). With no matching active
   run it returns `{ok:true, result:{cancelled:false}}` and emits no terminal event.
 - `shutdown` (or closing stdin) stops an active render, closes CS2, removes sidecar-created temp demo
-  links and exits.
+  links and exits. If a run was active it emits a terminal `record.cancelled`
+  (`message:"shutdown requested"`) before exiting (gate ordering guarantees no late terminal
+  event); with no active run it only replies `{ok:true}` and exits. During an in-flight
+  `assets.update`, shutdown ends the process (aborting the worker).
 
 ## Request → engine job mapping (parity slice)
 
@@ -217,11 +256,14 @@ Async events have no `id`:
   `fx` overrides; `ClipRef` indexes, result ordering and `parts/part_NN.mp4` association stay in
   request-flat order via the planner's explicit `partIndex` (see Slice 4C below).
 - Engine options: `width`/`height`/`fps` from `hlae`; `fov` default 90; `hud` default `"full"`;
-  `xray`; `hideDemoUi: true`; `blur:false`; `merge:false`; `keepParts:false`;
-  `partsDir: workDir/parts`; `out: workDir`; `setupCommands`; `autoStart` default true;
-  `startKey` default `"f10"`; `fixDemo: false` (the sidecar never runs `fixdemo.cjs`, so it cannot
-  modify the user's original demo and does not require Node). Music/skins/ReShade/Pixel world are
-  disabled; per-clip preset effects are applied through `Clip.fx` overrides (see below).
+  `xray`; `hideDemoUi: true`; `blur:false`; `merge:false`; `keepParts:false`; `keepRaw` from
+  `options.keepRaw`; `partsDir: workDir/parts`; `out: workDir`; `setupCommands`; `autoStart`
+  default true; `startKey` default `"f10"`; `fixDemo: false` (the sidecar never runs `fixdemo.cjs`,
+  so it cannot modify the user's original demo and does not require Node). Music/skins/ReShade/Pixel
+  world are disabled; per-clip preset effects are applied through `Clip.fx` overrides (see below).
+- **Tickrate contract:** `job.tickrate` may be omitted or `64`; non-64 values are rejected as
+  `invalid_request` because core render timing and `scripts/hud.cjs` use a fixed 64-tick timebase
+  (mixing camera's `job.tickrate` with core timing would silently produce wrong timing).
 - Engine changes in core: `Job.autoStart` (skip F10 binding, `clipforge_arm.cfg` runs
   `clipforge_run`), `Job.setupCommands` applied to the startup cfg, `Job.fixDemo` default true for
   the GUI (sidecar sets false), POV targeting parity (`mirv_script_load "mirv_script_spec_lock.js"`
@@ -234,10 +276,14 @@ Async events have no `id`:
   its exact old behavior and multi-clip jobs can mix presets per clip.
 - `closeRunningCs2` (default `false`): when true the sidecar closes an existing CS2 before
   `start_render_json`; when false core returns a clear "CS2 is already running" error.
-- `keepRaw` is accepted in the schema; raw takes remain in `workDir/.clipforge_last` under core's
-  existing cache behavior. DemoLab owns final `workDir` cleanup and preserves workDir when `keepRaw`
-  is set. `node.path`/`parserDir` are passed to core only when usable; nothing is downloaded and
-  `fixdemo.cjs` is skipped in the sidecar path.
+- **`keepRaw`:** when `options.keepRaw` is true the sidecar sets `job.keepRaw=true`; core moves each
+  raw take folder (all recorded streams) to `workDir/raw/take_<partIndex:02>` deterministically
+  instead of using the best-effort `workDir/.clipforge_last` cache / free-space deletion. A fresh
+  run clears `workDir/raw` when `keepRaw` is enabled. When `keepRaw` is false raw takes follow the
+  existing `.clipforge_last` cache behavior (kept only with sufficient free space). DemoLab owns
+  final `workDir` cleanup and must preserve `workDir` when `keepRaw` is set. `node.path`/`parserDir`
+  are passed to core only when usable; nothing is downloaded and `fixdemo.cjs` is skipped in the
+  sidecar path.
 
 ## Clip presets (Slice 3B)
 
@@ -264,7 +310,7 @@ metadata, so clips with different presets can live in one job with deterministic
 | `killFlash`, `flashColor` (`pink|white|gold`) | `clip.fx.killFlash` + `clip.fx.flashColor` (defaults `pink` when flash is on); ffmpeg screen-glow flash on kills. |
 | `hsZoom` | `clip.fx.hsZoom`; ffmpeg zoom on `clip.hsTicks` populated from `kills[].headshot`. |
 | `editFx` | `clip.fx.editFx`; ffmpeg grade/glow/punch-in/glitch/bars (shot shake uses optional `shotTicks`). |
-| `voice` (`none|all|team|enemy`) | Per-clip `clip.voice = [lo, hi]` mask (`all = -1,-1`; `team`/`enemy` use optional job `roster[]` slots/teams). |
+| `voice` (`none|all|team|enemy`) | Per-clip `clip.voice = [lo, hi]` 32-bit words (`all = -1,-1`; slots 1..32 go to `lo = tv_listen_voice_indices`, slots 33..64 go to `hi = tv_listen_voice_indices_h`; `team`/`enemy` use optional job `roster[]` slots/teams). |
 | `fov` (integer 60..120) | `clip.fx.fov`; `mirv_fov` set at clip start (job `fov` remains the baseline). |
 
 ### Prerequisites and limitations (warnings instead of silent wrong output)
@@ -275,10 +321,12 @@ metadata, so clips with different presets can live in one job with deterministic
   `player.steamid`, the clip falls back from `match` HUD to `full` HUD, keys are disabled, and a
   `record.warning` is emitted. POV-only clips never need Node.
 - **`hud: "game"`** needs the patched HLAE hook with `mirv_pov` (`pov/AfxHookSource2.dll` next to the
-  sidecar; dev builds also look in `res/pov`). There is no download/self-update path. When the hook
-  is unavailable the sidecar warns and falls back to `full` HUD instead of silently rendering the
-  wrong HUD; when present, `pov::prepare` copies the hook and junctions resources into the local
-  app-data copy as in the desktop app.
+  sidecar; dev builds also look in `res/pov`). There is no download/self-update path. Runtime
+  availability/status/prepare verify the hook's SHA-256 against `assets/PINS.json`; a missing or
+  mismatched hook warns (including the hash-check reason) and falls back to `full` HUD instead of
+  silently rendering the wrong HUD or loading an unverified DLL. When present and verified,
+  `pov::prepare` copies the hook and junctions resources into the local app-data copy as in the
+  desktop app.
 - **`camVictim`** emits replay metadata only from the request `kills[]`: `victimSlot` (1..=64) is
   preferred; if absent, the sanitized `victim` display name is used as a fallback (warned, because
   display-name targeting is fragile). If no kill has either, the replay is skipped with a warning.
@@ -286,7 +334,9 @@ metadata, so clips with different presets can live in one job with deterministic
   warning is emitted. **`hsZoom`** needs `kills[].headshot`; **`editFx`** works without metadata but
   the shot-shake part needs `shotTicks` (warned when absent).
 - **`voice: "team"|"enemy"`** needs optional `job.roster[]` entries (`steamid`/`accountId`, `slot`,
-  `team`); without a matching roster/team it warns and falls back to `none`. `none`/`all` need no
+  `team`); without a matching roster/team it warns and falls back to `none`. Slots 1..32 use the
+  low 32-bit word (`tv_listen_voice_indices`), slots 33..64 the high word (`_h`), shifted as
+  unsigned 32-bit values so slot 64 never emits a negative 64-bit value. `none`/`all` need no
   roster.
 - **`voiceTail`** requires a non-`none` voice mode and clip round metadata (`endsRound: true`,
   `respawn`, optional `nextStart`/`tailSecs`); otherwise it warns and skips the reaction tail.
@@ -304,7 +354,7 @@ metadata, no warning.
 
 | Field | Values / bounds | Default |
 | --- | --- | --- |
-| `mode` | `orbit`, `pan`, `zoom`, `static`, `chase`, `post-zoom` | required; unknown => POV-only |
+| `mode` | `orbit`, `pan`, `zoom`, `static`, `chase` | required; unknown => POV-only (`post-zoom` is deferred/not accepted) |
 | `anchor` | `last-kill`, `victim-death`, `target-death`, `clip-end`, `round-end`, `respawn` | `last-kill` |
 | `target` | `victim`, `killer`, `pov-player`, `world` | `victim` (`killer` for `chase`) |
 | `startDelaySec` | clamped `0..1` | `0.15` |
@@ -320,9 +370,10 @@ metadata, no warning.
 | `pushIn` | clamped `0.7..1` | `0.88` |
 
 Enums are trimmed/lowercased; invalid enum values fall back to defaults (mode falls back to POV-only);
-invalid number types fall back to defaults and numeric values are clamped. `post-zoom` is accepted as
-a post-only mode: it emits metadata (`take: "post-zoom"`, `used: false`, `fallback: false`) but no
-in-engine camera insert in 4B (ffmpeg post zoom is not implemented in the sidecar yet).
+invalid number types fall back to defaults and numeric values are clamped. `post-zoom` is **not**
+an accepted mode in this pass (post-zoom implementation is deferred): like any unknown mode it is
+dropped and the clip records POV-only with no camera metadata and no warning; it is not advertised
+in the accepted mode list.
 
 ### `clip.cameraAnchors` request schema
 
@@ -342,7 +393,7 @@ short windows warn and fall back to POV-only; they never fail the run.
     "killIndex": 0
   },
   "round": { "startTick": 400, "freezeEndTick": 500, "endTick": 2600, "nextStartTick": 4000 },
-  "gameTimeOffset": 10.0,
+  "gameTimeOffset": 10.0, // REQUIRED for camera planning; absent/null warns + falls back to POV
   "stepTicks": 2,
   "players": [
     {
@@ -361,6 +412,12 @@ short windows warn and fall back to POV-only; they never fail the run.
   accepts boolean or `0/1`; `duck` is clamped `0..1`; `stepTicks` is clamped to `1..64` (default 2)
   and must be positive. `round.nextStartTick` may be `null`/absent on the last round (anchors that
   need it warn/fallback).
+- **`gameTimeOffset` is required for a usable camera plan:** it is `game_time(anchorTick) -
+  anchorTick / tickrate`; when DemoLab omits it (or sends `null`) because the parser has no
+  `game_time`, the planner fails soft to POV (`used:false`, `fallback:true`, `take:"pov"`, no
+  insert) with a warning mentioning `gameTimeOffset` instead of silently treating it as `0.0`.
+  DemoLab deliberately omits the field when unavailable and treats the POV fallback as expected
+  (never mistime `mirv_campath` XML).
 - Sample arrays use `yaw` then `pitch` order exactly as shown (not the `scene.cjs` frame order).
 - `geometryPath` is only probed for presence/readability (read-only, local path, never downloaded).
   4B does **not** perform AWMH mesh collision/occlusion filtering yet; an unreadable path emits a
@@ -373,14 +430,18 @@ short windows warn and fall back to POV-only; they never fail the run.
 v1:
 
 - Anchor resolution: `last-kill`/`victim-death` use `anchor.killTick` (fallback: clip `killTicks` max);
-  `target-death` uses the victim kill tick or the target track's first alive→dead transition;
-  `clip-end` uses `clip.endTick`; `round-end` uses `round.endTick`; `respawn` uses
-  `round.nextStartTick` (missing on last round => warning + POV fallback).
+  `target-death` uses the victim/killer/POV kill tick or, when `killTick` is absent, the target
+  track's first alive→dead transition (for the victim role too); `clip-end` uses `clip.endTick`;
+  `round-end` uses `round.endTick`; `respawn` uses `round.nextStartTick` (missing on last round =>
+  warning + POV fallback).
 - Window: `start = anchorTick + round(startDelaySec * tickrate)`,
   `end = min(start + round(durationSec * tickrate), nextStartTick - 8)` (for kill anchors also clamped
   to `clip.endTick`; clip-end/round-end/respawn may run past clip end while staying before the next
   round). A window shorter than ~`0.35s` falls back to POV with a warning. `tickrate` comes from the
-  job (`job.tickrate`, default 64).
+  job (`job.tickrate`, default 64; non-64 requests are rejected earlier). The required target track
+  must have samples covering `[window.start, window.end]` within a small tolerance (0.1 s); a track
+  ending before/starting after the window warns and falls back to POV instead of silently clamping
+  to first/last sample.
 - Target/role: victim/killer/pov-player tracks are matched by role (preferring the anchor
   SteamID/slot); `world` uses the midpoint of victim/killer tracks. `chase` follows the target track
   (killer default) with a fixed relative offset computed at the window start — not a SourceMVM live
@@ -422,7 +483,9 @@ camera preset was resolved for that clip (omitted for POV/effects-only clips):
 
 Fallbacks keep `used: false`, `fallback: true`, `take: "pov"`, no insert, and surface their messages
 both in `camera.warnings` and through the existing `record.warning` event + terminal
-`record.done.params.warnings` list (still exactly one terminal event).
+`record.done.params.warnings` list (still exactly one terminal event). Warnings are intentionally
+emitted live and repeated in `record.done.warnings` for clients that only inspect the terminal
+result; clients such as DemoLab dedupe repeated warning lines.
 
 ## Forward-only pass planner (Slice 4C)
 
@@ -467,14 +530,19 @@ resolved demo play paths, tick windows and appended window metadata.
 ## Tests
 
 Unit tests live beside the code (`core/src/rec/render.rs`, `core/src/rec/assets.rs`,
-`core/src/rec/hlae.rs`, `sidecar/src/*.rs`) and cover auto-start
+`core/src/rec/hlae.rs`, `core/src/rec/pov.rs`, `sidecar/src/*.rs`) and cover auto-start
 /manual cfg generation, POV pre-command ordering/lock/name fallback, slot validation, setup
 commands, request→job mapping, camera preset/anchor parsing, planner/XML determinism and bounds,
 fail-soft POV fallback + warnings, `record.done` camera metadata mapping, insert `rec_mult` and
-per-clip `mirv_fov` restore + generated insert XML cfg files, demo-path prep/cleanup, `ffmpeg.ini`,
+per-clip `mirv_fov` restore + generated insert XML cfg files, early-clip/POV fallback cfg, demo-path
+run-owned prep/cleanup (foreign temp file preserved), `keepRaw` job mapping/raw layout, tickrate
+rejection, voice 32/33/64 high-word masks, `gameTimeOffset` absent/null fallback, victim
+`target-death` fallback, camera sample coverage fallback, runtime POV hash check, partial asset
+update results, `ffmpeg.ini`,
 protocol serialization, explicit asset status/check/update verification/atomic swap/preservation,
-`assets.progress`/`assets.log` event shapes, manifest/POV-hash pins, and a static no-hidden-network
-assertion (record path vs asset module, sidecar dependency checks, core `rec::render` checks).
+`assets.progress`/`assets.log` event shapes, busy/shutdown guards, progress `step`/`clipIndex`,
+manifest/POV-hash pins, and a broadened static no-hidden-network/child-stdout assertion (sidecar
+record path vs asset module, sidecar dependency checks, core record-reachable modules).
 Slice 4C adds tests for forward-only pass grouping/splits/deterministic ordering/flat part-index
 preservation/warnings, request/prep integration with camera metadata and cleanup, done-result
 ordering/part mapping, same-demo pass reload cfg, non-overlap cfg parity and part-index output

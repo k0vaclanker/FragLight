@@ -26,7 +26,7 @@ pub fn ensure_cli() -> Result<PathBuf, String> {
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let zip = dir.join("cli.zip");
     let url = format!("https://github.com/ValveResourceFormat/ValveResourceFormat/releases/download/{S2V_VERSION}/cli-windows-x64.zip");
-    crate::rec::ffmpeg::download(&url, &zip, &|_, _| {}).map_err(|e| t!("could not download Source 2 Viewer: {e}", e))?;
+    crate::rec::asset_net::download(&url, &zip, &|_, _| {}).map_err(|e| t!("could not download Source 2 Viewer: {e}", e))?;
     let mut cmd = Command::new("tar");
     cmd.arg("-xf").arg(&zip).arg("-C").arg(&dir);
     crate::util::no_window(&mut cmd);

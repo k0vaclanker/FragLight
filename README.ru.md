@@ -5,16 +5,25 @@
 ### Кидаешь демку CS2, получаешь хайлайты.
 **Нативная программа для Windows на чистом Rust. Без браузера внутри, без Electron, без WebView. 0% процессора в простое.**
 
-[Скачать](https://github.com/BeanDx/FragLight/releases/latest) · [English](README.md) · Русский
+[Исходники](https://github.com/k0vaclanker/FragLight) · [English](README.md) · Русский
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0c1016?style=for-the-badge&logo=windows&logoColor=2ee6c0)](#что-нужно)
-[![Release](https://img.shields.io/github/v/release/BeanDx/FragLight?style=for-the-badge&color=8b7cff&labelColor=0c1016)](https://github.com/BeanDx/FragLight/releases/latest)
 [![Native](https://img.shields.io/badge/100%25-native%20Rust-0c1016?style=for-the-badge&logo=rust&logoColor=f74c00)](#по-настоящему-нативная)
 [![GPU](https://img.shields.io/badge/drawn%20on-wgpu-0c1016?style=for-the-badge&logo=vulkan&logoColor=ac162c)](#по-настоящему-нативная)
 [![License](https://img.shields.io/badge/license-MIT-0c1016?style=for-the-badge&logoColor=2ee6c0)](LICENSE)
-[![Stars](https://img.shields.io/github/stars/BeanDx/FragLight?style=for-the-badge&color=f5c518&labelColor=0c1016)](https://github.com/BeanDx/FragLight/stargazers)
 
 </div>
+
+> **Форк (`k0vaclanker/FragLight`):** отдельный форк, который ведёт `k0valik` для передачи
+> движка записи DemoLab. Headless-сайдкар записи лежит в `sidecar/` (бинарь `fraglight-engine`,
+> собирается только на Windows, потому что `clipforge-core` содержит безусловные Windows-импорты).
+> Сборка: `cargo build --release -p fraglight-engine`; CI запускает clippy сайдкара, тесты
+> workspace и сборку сайдкара на Windows, а Ubuntu-job проверяет только rustfmt сайдкара.
+> В форке **нет** автообновления/релизов upstream: унаследованный самообновлятор `BeanDx` и
+> автоматические загрузчики/ensure для HLAE/FFmpeg/ReShade отключены или работают только с
+> локальными файлами. Во время записи сайдкар не обращается к сети; только явные
+> `assets.check`/`assets.update` скачивают закреплённые upstream-ассеты (`assets/PINS.json`).
+> Остальная унаследованная GUI-часть заморожена и вне рамок работы над сайдкаром.
 
 <br>
 
@@ -155,13 +164,19 @@ demoparser2 достает из демки киллы, урон, позиции 
 
 - Windows 10 или 11
 - [Counter-Strike 2](https://store.steampowered.com/app/730) из Steam
-- Все. HLAE и ffmpeg мастер настройки скачает сам, если их нет
+- HLAE и ffmpeg должны быть предоставлены локально (headless-сайдкар может явно проверить/обновить
+  закреплённые upstream-ассеты через `assets.check`/`assets.update`; фоновой загрузки и
+  самообновления нет). Автоматические загрузчики/ensure для HLAE/FFmpeg/ReShade в ядре отключены
+  или работают только с локальными файлами.
 
-ReShade (~10 МБ) и Source 2 Viewer CLI (~53 МБ) скачиваются при первом использовании функций, которым они нужны. Для Bodycam нужен Unreal Engine 5.8 и нормальная видеокарта.
+Source 2 Viewer CLI (~53 МБ) по-прежнему скачивается унаследованными GUI-функциями, которым он нужен;
+для Bodycam нужен Unreal Engine 5.8 и нормальная видеокарта. Файлы ReShade нужно установить вручную.
 
 ## Как запустить
 
-Скачай `FragLight_x.y.z_x64-setup.exe` из [Releases](https://github.com/BeanDx/FragLight/releases) и запусти. Если у тебя уже стоит FragLight 0.11 или новее, он обновится сам и сохранит все настройки, демки и историю.
+Этот форк не публикует и не использует релизы upstream `BeanDx` и не имеет самообновления. Собери
+из исходников ниже (сайдкар: `cargo build --release -p fraglight-engine`); унаследованные
+GUI-сценарии вне рамок передачи движка записи.
 
 1. Пройди мастер настройки (потом он есть и в настройках).
 2. Кинь `.dem` в окно или нажми **открыть** рядом с матчем на Главной.
@@ -174,15 +189,18 @@ ReShade (~10 МБ) и Source 2 Viewer CLI (~53 МБ) скачиваются пр
 Нужен [Rust](https://rustup.rs) stable с Visual Studio C++ build tools и [Node.js](https://nodejs.org) 18+ для скриптов разбора демок.
 
 ```bash
-git clone https://github.com/BeanDx/FragLight.git
+git clone https://github.com/k0vaclanker/FragLight.git
 cd FragLight
 npm install
 cargo run --release
+# headless-сайдкар записи (сборка только на Windows):
+cargo build --release -p fraglight-engine
 ```
 
-`npm run parser` собирает встроенный парсер на Node.js, потом `npm run release` собирает подписанный установщик.
+`npm run parser` собирает встроенный парсер на Node.js. Работа этого форка над движком записи —
+Windows-only сайдкар; инструменты релизов/самообновления upstream отключены.
 
-Старая версия на Tauri + React лежит в ветке [`tauri-legacy`](https://github.com/BeanDx/FragLight/tree/tauri-legacy).
+Старая версия на Tauri + React лежит в ветке upstream [`tauri-legacy`](https://github.com/BeanDx/FragLight/tree/tauri-legacy).
 
 ## Вопросы
 
@@ -249,7 +267,7 @@ CS2 запускается через HLAE с <code>-insecure</code>, так ч�
 
 ## Планы
 
-- [x] Установщик и автообновления
+- [ ] Установщик и автообновления (самообновление upstream отключено в этом форке)
 - [x] Мастер настройки
 - [x] Одно видео из нескольких демок
 - [x] 3D-превью и весь матч в 3D
@@ -260,7 +278,7 @@ CS2 запускается через HLAE с <code>-insecure</code>, так ч�
 - [ ] Плашки в видео (WALLBANG, 1v3 CLUTCH)
 - [ ] Обрезка и пресеты экспорта для TikTok и Discord
 
-FragLight я делаю один. Нашел баг или хочешь что-то добавить? Открой [issue](https://github.com/BeanDx/FragLight/issues).
+FragLight я делаю один. Нашел баг или хочешь что-то добавить? Открой [issue](https://github.com/k0vaclanker/FragLight/issues).
 
 ## Лицензия
 

@@ -457,10 +457,10 @@ pub fn start(inp: Input, sink: Sink, stage: &dyn Fn(String), stop: &AtomicBool) 
     let stopped = || if stop.load(Ordering::SeqCst) { Err(t!("render stopped").to_string()) } else { Ok(()) };
     let (mut clips, src) = clips(&inp)?;
     stage(t!("checking HLAE...").into());
-    let hlae = crate::rec::hlae::ensure_hlae(sink.clone(), inp.hlae.clone()).unwrap_or_else(|_| inp.hlae.clone());
+    let hlae = crate::rec::hlae::resolve_hlae(inp.hlae.clone()).unwrap_or_else(|_| inp.hlae.clone());
     stopped()?;
     stage("ffmpeg...".into());
-    crate::rec::ffmpeg::ensure_ffmpeg(sink.clone(), hlae.clone())?;
+    crate::rec::ffmpeg::resolve_ffmpeg(hlae.clone())?;
     stopped()?;
     // before the game starts: without the track there's no point in recording for it
     let track = match &inp.clip.music {
@@ -476,7 +476,7 @@ pub fn start(inp: Input, sink: Sink, stage: &dyn Fn(String), stop: &AtomicBool) 
     stopped()?;
     if inp.clip.fx.rtx {
         stage(t!("preparing ReShade...").into());
-        crate::rec::reshade::ensure_reshade(sink.clone())?;
+        crate::rec::reshade::require_reshade(sink.clone())?;
         stopped()?;
     }
     stage(t!("closing CS2...").into());

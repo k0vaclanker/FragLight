@@ -1,117 +1,21 @@
 // HLAE is the recording engine (hooks into CS2: camera, video capture, sky, masks). Nobody has to
 // install it by hand: we keep our own copy of the latest GitHub release (advancedfx/advancedfx) in
 // %LOCALAPPDATA%\clipforge\hlae, which runs without installing and without admin rights.
-// The HLAE hook is tied to the CS2 build: after a game update the old HLAE crashes on launch
-// ("Problem in ...addresses.cpp"), and a fixed HLAE usually ships the same day. So on app start
-// and before every recording we compare the release tag and update our copy.
-//
-// The GUI helpers (ensure_hlae/fetch) and the explicit asset manager (core::rec::assets) share the
-// same release lookup, archive unpacking and atomic install helper. The sidecar record path never
-// calls ensure_hlae/fetch; only explicit assets.check/assets.update may use the network.
+// The HLAE hook is tied to the CS2 build: after a game update the old HLAE can crash on launch.
+// Automatic release checks/retrieval are disabled in the fork; explicit updates go through the
+// sidecar assets.check/assets.update protocol using core::rec::asset_net + core::rec::assets.
+// The record path only resolves an existing local install (never touches the network).
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::rec::assets::normalize_version;
-use crate::rec::ffmpeg::download;
 use crate::rec::render::no_window;
 
 pub const VERSION_FILE: &str = "clipforge_version.txt";
 
 pub fn own_dir() -> PathBuf {
     crate::rec::assets::default_assets_root().join("hlae")
-}
-
-#[derive(Debug, Clone)]
-pub struct ReleaseInfo {
-    pub tag: String,
-    pub url: String,
-    pub asset_name: String,
-    pub size: Option<u64>,
-    pub sha256: Option<String>,
-}
-
-fn agent(redirects: u32) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .max_redirects(redirects)
-        .timeout_global(Some(std::time::Duration::from_secs(10)))
-        .build()
-        .into()
-}
-
-fn parse_github_digest(value: Option<&serde_json::Value>) -> Option<String> {
-    let raw = value?.as_str()?.trim();
-    let hex = raw.strip_prefix("sha256:")?.trim().to_ascii_lowercase();
-    (hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())).then_some(hex)
-}
-
-// Tag, zip URL, size and SHA-256 of the latest official release: via the GitHub API (which also
-// carries the asset digest when GitHub provides it), or if the API is rate limited, via the
-// releases/latest redirect to the tag (v2.192.10 -> hlae_2_192_10.zip; no digest then).
-pub fn latest_release_info() -> Result<ReleaseInfo, String> {
-    if let Ok(mut r) = agent(5)
-        .get("https://api.github.com/repos/advancedfx/advancedfx/releases/latest")
-        .header("User-Agent", "clipforge")
-        .call()
-    {
-        if let Ok(text) = r.body_mut().read_to_string() {
-            if let Ok(j) = serde_json::from_str::<serde_json::Value>(&text) {
-                let tag = j["tag_name"].as_str().unwrap_or_default().to_string();
-                let asset = j["assets"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find_map(|a| {
-                        let name = a["name"].as_str()?;
-                        let lower = name.to_lowercase();
-                        if !(lower.starts_with("hlae_") && lower.ends_with(".zip")) {
-                            return None;
-                        }
-                        let url = a["browser_download_url"].as_str()?;
-                        if !url.starts_with(
-                            "https://github.com/advancedfx/advancedfx/releases/download/",
-                        ) {
-                            return None;
-                        }
-                        Some((name.to_string(), url.to_string(), a))
-                    });
-                if let Some((asset_name, url, a)) = asset
-                    && !tag.is_empty()
-                {
-                    return Ok(ReleaseInfo {
-                        tag,
-                        url,
-                        asset_name,
-                        size: a["size"].as_u64(),
-                        sha256: parse_github_digest(a.get("digest")),
-                    });
-                }
-            }
-        }
-    }
-    let r = agent(0)
-        .get("https://github.com/advancedfx/advancedfx/releases/latest")
-        .call()
-        .map_err(|e| e.to_string())?;
-    let loc = r
-        .headers()
-        .get("location")
-        .and_then(|v| v.to_str().ok())
-        .ok_or(t!("no HLAE release link"))?;
-    let tag = loc.rsplit('/').next().ok_or(t!("no HLAE release tag"))?;
-    let asset_name = format!("hlae_{}.zip", tag.trim_start_matches('v').replace('.', "_"));
-    Ok(ReleaseInfo {
-        tag: tag.to_string(),
-        url: format!("https://github.com/advancedfx/advancedfx/releases/download/{tag}/{asset_name}"),
-        asset_name,
-        size: None,
-        sha256: None,
-    })
-}
-
-// tag and zip URL of the latest release (GUI helper; explicit asset checks use ReleaseInfo)
-fn latest_release() -> Result<(String, String), String> {
-    latest_release_info().map(|r| (r.tag, r.url))
 }
 
 pub fn find_hlae(dir: &Path) -> Option<PathBuf> {
@@ -159,7 +63,7 @@ pub fn unpack_hlae_archive(zip: &Path, unpack: &Path) -> Result<PathBuf, String>
     let mut cmd = Command::new("tar");
     cmd.arg("-xf").arg(zip).arg("-C").arg(unpack);
     no_window(&mut cmd);
-    if !cmd.status().map(|s| s.success()).unwrap_or(false) {
+    if !crate::rec::quiet_status(&mut cmd).map(|s| s.success()).unwrap_or(false) {
         return Err(t!("could not unpack HLAE").into());
     }
     let exe = find_hlae(unpack).ok_or(t!("no HLAE.exe in the archive"))?;
@@ -207,49 +111,16 @@ pub fn install_hlae_dir(new_dir: &Path, target_dir: &Path, tag: &str) -> Result<
     )
 }
 
-fn fetch(dir: &Path, tag: &str, url: &str, on: &dyn Fn(f64, f64)) -> Result<PathBuf, String> {
-    let tmp = dir.with_file_name("hlae_download");
-    let _ = fs::remove_dir_all(&tmp);
-    let res = (|| -> Result<(), String> {
-        fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-        let zip = tmp.join("hlae.zip");
-        download(url, &zip, on)?;
-        let unpack = tmp.join("unpack");
-        let new = unpack_hlae_archive(&zip, &unpack)?;
-        install_hlae_dir(&new, dir, tag)?;
-        Ok(())
-    })();
-    let _ = fs::remove_dir_all(&tmp);
-    res?;
-    Ok(dir.join("HLAE.exe"))
-}
-
-// HLAE path matching the current CS2. Our own copy of the latest release comes first: its tag is
-// checked against GitHub and a new release gets downloaded (progress via hlae-progress, MB).
-// If GitHub is unreachable or the download fails, use what we have: our copy, the path from
-// settings or HLAE from the usual places (so it works offline too).
-pub fn ensure_hlae(app: super::host::Sink, current: String) -> Result<String, String> {
-    (move || {
-        let dir = own_dir();
-        let own = dir.join("HLAE.exe");
-        let have = fs::read_to_string(dir.join(VERSION_FILE)).map(|t| t.trim().to_string()).ok();
-        let fallback = || {
-            if own.exists() { return Some(own.to_string_lossy().into_owned()); }
-            crate::rec::music::locate_hlae(current.clone())
-        };
-        let (tag, url) = match latest_release() {
-            Ok(r) => r,
-            Err(e) => return fallback().ok_or(t!("couldn't get the latest HLAE version: {e}", e)),
-        };
-        if own.exists() && have.as_deref() == Some(tag.as_str()) {
-            return Ok(own.to_string_lossy().into_owned());
-        }
-        let on = |done: f64, total: f64| { let _ = super::host::emit(&app, "hlae-progress", (done, total)); };
-        match fetch(&dir, &tag, &url, &on) {
-            Ok(p) => Ok(p.to_string_lossy().into_owned()),
-            Err(e) => fallback().ok_or(e),
-        }
-    })()
+// Local HLAE resolution only: our own managed copy or the configured/usual install path.
+// Automatic release checks/retrieval are disabled in the fork (explicit updates go through the
+// sidecar's assets.update).
+pub fn resolve_hlae(current: String) -> Result<String, String> {
+    let own = own_dir().join("HLAE.exe");
+    if own.exists() {
+        return Ok(own.to_string_lossy().into_owned());
+    }
+    crate::rec::music::locate_hlae(current)
+        .ok_or_else(|| "HLAE.exe not found (automatic retrieval is disabled; use assets.update in the sidecar or configure HLAE manually)".to_string())
 }
 
 #[cfg(test)]
@@ -303,23 +174,4 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // network: cargo test --lib hlae -- --ignored
-    #[test]
-    #[ignore]
-    fn update_keeps_ffmpeg_and_writes_tag() {
-        let root = std::env::temp_dir().join("cf_hlae_test");
-        let _ = fs::remove_dir_all(&root);
-        let dir = root.join("hlae");
-        fs::create_dir_all(dir.join("ffmpeg").join("bin")).unwrap();
-        fs::write(dir.join("ffmpeg").join("bin").join("ffmpeg.exe"), b"x").unwrap();
-        fs::write(dir.join(VERSION_FILE), "v0.0.1").unwrap();
-        let (tag, url) = latest_release().unwrap();
-        let exe = fetch(&dir, &tag, &url, &|_, _| {}).unwrap();
-        assert!(exe.exists());
-        assert!(dir.join("x64").join("AfxHookSource2.dll").exists());
-        assert_eq!(fs::read_to_string(dir.join(VERSION_FILE)).unwrap(), tag);
-        assert!(dir.join("ffmpeg").join("bin").join("ffmpeg.exe").exists());
-        assert!(!root.join("hlae_old").exists());
-        let _ = fs::remove_dir_all(&root);
-    }
 }

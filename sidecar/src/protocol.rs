@@ -51,12 +51,14 @@ pub fn normalize_progress(progress: f32) -> f64 {
     (progress as f64 / 100.0).clamp(0.0, 1.0)
 }
 
-pub fn progress_event(run_id: &str, progress: f32) -> Value {
+pub fn progress_event(run_id: &str, step: &str, progress: f32, clip_index: usize) -> Value {
     event(
         "record.progress",
         json!({
             "runId": run_id,
+            "step": step,
             "progress": normalize_progress(progress),
+            "clipIndex": clip_index,
         }),
     )
 }
@@ -168,10 +170,15 @@ mod tests {
         assert_eq!(normalize_progress(150.0), 1.0);
         assert_eq!(normalize_progress(-5.0), 0.0);
         assert_eq!(normalize_progress(f32::NAN), 0.0);
-        let v = progress_event("r1", 42.0);
+        let v = progress_event("r1", "Recording 1/3: Round 7 (clip-a)", 42.0, 0);
         assert_eq!(v["event"], "record.progress");
         assert_eq!(v["params"]["runId"], "r1");
+        assert_eq!(v["params"]["step"], "Recording 1/3: Round 7 (clip-a)");
         assert_eq!(v["params"]["progress"], 0.42);
+        assert_eq!(v["params"]["clipIndex"], 0);
+        let v = progress_event("r1", "Recording 3/3: Round 8 (clip-c)", 100.0, 2);
+        assert_eq!(v["params"]["progress"], 1.0);
+        assert_eq!(v["params"]["clipIndex"], 2);
     }
 
     #[test]

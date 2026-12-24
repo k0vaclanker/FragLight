@@ -286,7 +286,7 @@ impl App {
         let ids: Vec<String> = info["players"].as_array().map(|a| a.iter().filter_map(|p| p["id"].as_str().map(str::to_string)).collect()).unwrap_or_default();
         let Some(path) = self.demo.parsed.as_ref().map(|p| p.path.clone()) else { return Task::none() };
         self.dz.levels_err = None;
-        Task::perform(blocking(move || clipforge_core::rec::render::faceit_levels(key, ids)), move |r| Msg::Dz(ZMsg::Levels(path.clone(), r)))
+        Task::perform(blocking(move || clipforge_core::faceit::faceit_levels(key, ids)), move |r| Msg::Dz(ZMsg::Levels(path.clone(), r)))
     }
 
     pub(crate) fn dz_update(&mut self, m: ZMsg) -> Task<Msg> {

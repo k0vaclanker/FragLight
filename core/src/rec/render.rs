@@ -260,6 +260,9 @@ pub struct Job {
     merge: bool,
     #[serde(default)]
     keep_parts: bool,
+    // sidecar `keepRaw`: preserve raw take folders under <out>/raw/take_NN (no heuristic delete)
+    #[serde(default)]
+    keep_raw: bool,
     // multi-demo montage: clips go as separate part_NN.mp4 files into this folder, no reel and no notification
     #[serde(default)]
     parts_dir: Option<String>,
@@ -389,7 +392,8 @@ fn reel_with_transitions(ff: &Path, parts: &[PathBuf], dst: &Path, enc: Option<&
     for p in parts { cmd.arg("-i").arg(p); }
     cmd.arg("-filter_complex").arg(&g).args(["-map", &v, "-map", &a]).args(codec_args(enc, crf))
         .args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]).arg(dst)
-        .stdout(std::process::Stdio::piped());
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
     no_window(&mut cmd);
     let Ok(mut child) = cmd.spawn() else { return false };
     if let Some(out) = child.stdout.take() {
@@ -415,7 +419,7 @@ fn concat_clips(ff: &Path, parts: &[PathBuf], dst: &Path, list: &Path) -> bool {
     cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-xerror", "-f", "concat", "-safe", "0", "-i"]).arg(list)
         .args(["-c:v", "copy", "-c:a", "aac", "-ar", "48000", "-b:a", "192k", "-movflags", "+faststart"]).arg(dst);
     no_window(&mut cmd);
-    let ok = cmd.status().map(|s| s.success()).unwrap_or(false) && dst.exists();
+    let ok = crate::rec::quiet_status(&mut cmd).map(|s| s.success()).unwrap_or(false) && dst.exists();
     let _ = fs::remove_file(list);
     ok
 }
@@ -430,6 +434,11 @@ pub fn part_file_name(index: usize) -> String {
 // otherwise the take/recording order (desktop GUI and legacy jobs keep the old numbering).
 fn clip_output_index(clip: &Clip, take_index: usize) -> usize {
     clip.part_index.unwrap_or(take_index)
+}
+
+// Deterministic raw-take layout when `keepRaw` is enabled: <out>/raw/take_<partIndex:02>.
+fn raw_take_dir(out: &Path, out_index: usize) -> PathBuf {
+    out.join("raw").join(format!("take_{out_index:02}"))
 }
 
 // Player display names are only used as a fallback when no numeric slot is available. Strip command
@@ -702,7 +711,7 @@ fn add_track(ff: &Path, video: &Path, wav: &Path, at: f64, last: bool) -> bool {
         };
         cmd.args(["-filter_complex", &g, "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-t", &format!("{secs:.3}"), "-movflags", "+faststart"]).arg(&tmp);
         no_window(&mut cmd);
-        cmd.status().is_ok_and(|s| s.success()) && fs::metadata(&tmp).is_ok_and(|m| m.len() > 0)
+        crate::rec::quiet_status(&mut cmd).is_ok_and(|s| s.success()) && fs::metadata(&tmp).is_ok_and(|m| m.len() > 0)
     };
     // a recording without the game's sound has nothing to mix with
     let ok = (run(true) || run(false)) && fs::rename(&tmp, video).is_ok();
@@ -1429,26 +1438,6 @@ pub fn demo_info(path: String) -> Result<String, String> {
     run_node("info.cjs", &[&path])
 }
 
-// Current FACEIT level and elo of players by steamid. The FACEIT Data API doesn't answer without a key,
-// the user gets one at developers.faceit.com. Players without a FACEIT account are just skipped.
-pub fn faceit_levels(key: String, steamids: Vec<String>) -> Result<HashMap<String, (u64, u64)>, String> {
-    let mut out = HashMap::new();
-    for id in steamids {
-        let url = format!("https://open.faceit.com/data/v4/players?game=cs2&game_player_id={id}");
-        match ureq::get(&url).header("Authorization", &format!("Bearer {}", key.trim())).call() {
-            Ok(mut r) => {
-                let v: serde_json::Value = serde_json::from_str(&r.body_mut().read_to_string().map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
-                let g = &v["games"]["cs2"];
-                if let (Some(l), Some(e)) = (g["skill_level"].as_u64(), g["faceit_elo"].as_u64()) { out.insert(id, (l, e)); }
-            }
-            Err(ureq::Error::StatusCode(401 | 403)) => return Err(t!("FACEIT rejected the API key").into()),
-                Err(_) => {} // 404: the player has no FACEIT
-        }
-    }
-    Ok(out)
-}
-
 // Player view angles per clip tick, for lyrics pinned in the world (scripts/cam.cjs).
 pub fn parse_cam(path: String, steamid: String, ranges: String, victims: Option<String>) -> Result<String, String> {
     // victims are per-clip victims (target frame in the Night preset); then eye and target positions too
@@ -1626,7 +1615,9 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         }
             // at every clip start: cheat cvars get reset after playdemo of the next demo
         if j.potato { sky_on += POTATO_CMDS; }
-        let mut start_cfg = format!("{sky_on}spec_player {target}\n");
+        // Fallback POV targeting at clip start too: a very early clip or a pass reload can miss
+        // cf_<i>_pre, so always issue unlock -> spec_mode 2 -> spec_player -> lock here.
+        let mut start_cfg = format!("{sky_on}mirv_script_spec_lock 0\nspec_mode 2\nspec_player {target}\n");
         if let Some(slot) = lock_slot {
             // harmless re-issue if cf_<i>_pre was missed on a very early clip
             start_cfg += &format!("mirv_script_spec_lock {slot}\n");
@@ -1904,8 +1895,7 @@ fn kill_cs2() -> bool {
     cmd.args(["/IM", "cs2.exe", "/F"]);
     no_window(&mut cmd);
     // taskkill prints its result on stdout; keep the headless sidecar's protocol stdout clean
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    let _ = cmd.status();
+    let _ = crate::rec::quiet_status(&mut cmd);
     for _ in 0..30 {
         if !process_running("cs2.exe") { return true; }
         thread::sleep(Duration::from_millis(500));
@@ -2036,7 +2026,7 @@ fn night_pre(j: &Job, ff: &Path, d: &Path) -> Option<PathBuf> {
     );
     cmd.arg("-filter_complex").arg(&g).args(["-map", "[out]"]).args(codec_args(None, 14)).arg(&out);
     no_window(&mut cmd);
-    (cmd.status().map(|s| s.success()).unwrap_or(false) && out.exists()).then_some(out)
+    (crate::rec::quiet_status(&mut cmd).map(|s| s.success()).unwrap_or(false) && out.exists()).then_some(out)
 }
 
 fn finish_take(j: &Job, ff: &Path, d: &Path, clip: &Clip, dst: &Path, hud_dir: Option<&Path>, lyr_dir: Option<&Path>, on_progress: &dyn Fn(f64)) -> bool {
@@ -2189,6 +2179,7 @@ fn finish_take(j: &Job, ff: &Path, d: &Path, clip: &Clip, dst: &Path, hud_dir: O
         no_window(&mut cmd);
     // ffmpeg reports how much video is encoded (out_time_us), pass the fraction on
         cmd.args(["-progress", "pipe:1", "-nostats"]).arg(dst)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
         let Ok(mut child) = cmd.spawn() else { return false };
         let total = out_duration(j, clip).max(0.1);
@@ -2207,7 +2198,7 @@ fn finish_take(j: &Job, ff: &Path, d: &Path, clip: &Clip, dst: &Path, hud_dir: O
 }
 
 // Headless bridge for the sidecar: accepts the engine job JSON, deserializes and starts the render.
-// The caller supplies every path explicitly; this never calls ensure_hlae/ensure_ffmpeg or any download.
+// The caller supplies every path explicitly; this never calls external asset helpers or network code.
 pub fn start_render_json(app: super::host::Sink, job_json: serde_json::Value) -> Result<(), String> {
     let job: Job = serde_json::from_value(job_json).map_err(|e| t!("render job: {e}", e))?;
     start_render(app, job)
@@ -2536,25 +2527,39 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                     });
                     done_info.push((clip.group, clip.round, clip.kill_ticks.len()));
                     done_from.push((i, 1));
-                                    // a montage piece with the night look: raw footage (with depth and weapon mask streams) stays next to
-                                    // the pieces, the next demo clears the cache, and it shows what HLAE recorded
-                    if let (Some(pd), true) = (&job.parts_dir, clip.night) {
-                        let _ = fs::rename(d, PathBuf::from(pd).join(format!("take_night_{i:02}")));
-                    }
-                                    // raw footage goes to the "Rebuild without the game" cache (the next render frees the space)
-                                    // if there's room; otherwise it's deleted and rebuilding this render will ask for a new recording
-                    let room = crate::rec::preflight::free_bytes(&out_dir).is_some_and(|f| f > KEEP_RAW_FREE);
-                    let kept = room && d.exists() && d.file_name().is_some_and(|n| fs::rename(d, cache.join(n)).is_ok());
-                    if !kept { let _ = fs::remove_dir_all(d); }
-                    if let (true, Some(n)) = (kept, d.file_name()) {
-                        compare.push(CompareItem {
-                            name: dst.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
-                            out: dst.to_string_lossy().to_string(),
-                            take: cache.join(n).join("video.mp4").to_string_lossy().to_string(),
-                            dur: out_duration(&job, &clip),
-                            segs: clip_segs(&job, &clip),
-                        });
-                        let _ = fs::write(cache.join("compare.json"), serde_json::to_string(&compare).unwrap_or_default());
+                    if job.keep_raw {
+                        // Explicit sidecar/DemoLab `keepRaw`: preserve the raw take untouched under
+                        // <out>/raw/take_NN (deterministic by request-flat part index) instead of
+                        // the best-effort `.clipforge_last` cache / free-space deletion.
+                        let raw_root = out_dir.join("raw");
+                        let raw_desc = raw_take_dir(&out_dir, out_index);
+                        let _ = fs::create_dir_all(&raw_root);
+                        let _ = fs::remove_dir_all(&raw_desc);
+                        if d.exists() && fs::rename(d, &raw_desc).is_err() {
+                            // keep the take in the temp folder instead of deleting it
+                            eprintln!("fraglight: couldn't move raw take {} to {}", d.display(), raw_desc.display());
+                        }
+                    } else {
+                        // a montage piece with the night look: raw footage (with depth and weapon mask streams) stays next to
+                        // the pieces, the next demo clears the cache, and it shows what HLAE recorded
+                        if let (Some(pd), true) = (&job.parts_dir, clip.night) {
+                            let _ = fs::rename(d, PathBuf::from(pd).join(format!("take_night_{i:02}")));
+                        }
+                        // raw footage goes to the "Rebuild without the game" cache (the next render frees the space)
+                        // if there's room; otherwise it's deleted and rebuilding this render will ask for a new recording
+                        let room = crate::rec::preflight::free_bytes(&out_dir).is_some_and(|f| f > KEEP_RAW_FREE);
+                        let kept = room && d.exists() && d.file_name().is_some_and(|n| fs::rename(d, cache.join(n)).is_ok());
+                        if !kept { let _ = fs::remove_dir_all(d); }
+                        if let (true, Some(n)) = (kept, d.file_name()) {
+                            compare.push(CompareItem {
+                                name: dst.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+                                out: dst.to_string_lossy().to_string(),
+                                take: cache.join(n).join("video.mp4").to_string_lossy().to_string(),
+                                dur: out_duration(&job, &clip),
+                                segs: clip_segs(&job, &clip),
+                            });
+                            let _ = fs::write(cache.join("compare.json"), serde_json::to_string(&compare).unwrap_or_default());
+                        }
                     }
                     let _ = fs::remove_dir_all(&hud_dir);
                     let _ = fs::remove_dir_all(&lyr_dir);
@@ -3279,6 +3284,38 @@ mod sidecar_tests {
     }
 
     #[test]
+    fn early_clip_start_cfg_still_sets_spec_mode_and_pov_lock_fallback() {
+        // A clip starting before ARM_TICK/pre-roll schedule (or right after a pass reload) misses
+        // cf_<i>_pre; cf_<i>_s must still issue unlock -> spec_mode 2 -> spec_player -> lock.
+        let mut j = job(true, &[]);
+        j.clips[0].start = 10;
+        j.clips[0].end = 90;
+        j.clips[0].slot = 3;
+        let (_, run, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+        assert!(run.contains("mirv_cmd addAtTick 1 \"exec cf_0_pre\"\n"));
+        assert!(run.contains("mirv_cmd addAtTick 10 \"exec cf_0_s\"\n"));
+        let start_cfg = file(&files, "cf_0_s");
+        assert!(
+            start_cfg.contains("mirv_script_spec_lock 0\nspec_mode 2\nspec_player 3\nmirv_script_spec_lock 3\n"),
+            "{start_cfg}"
+        );
+        assert!(start_cfg.ends_with("mirv_streams record start\n"), "{start_cfg}");
+
+        // name fallback also gets spec_mode 2 and never locks
+        let mut named = job(true, &[]);
+        named.clips[0].start = 20;
+        named.clips[0].slot = 0;
+        named.clips[0].name = "KÁZSÉ ♿".into();
+        let (_, _, files) = build_cfg(&named, 60, Path::new("w"), Path::new("cfg"));
+        let start_cfg = file(&files, "cf_0_s");
+        assert!(
+            start_cfg.contains("mirv_script_spec_lock 0\nspec_mode 2\nspec_player \"KÁZSÉ ♿\"\nmirv_streams record start\n"),
+            "{start_cfg}"
+        );
+        assert!(!start_cfg.contains("mirv_script_spec_lock 3"));
+    }
+
+    #[test]
     fn pov_name_fallback_for_slot_zero_is_sanitized_and_never_locks() {
         let mut j = job(false, &[]);
         j.clips[0].slot = 0;
@@ -3289,8 +3326,9 @@ mod sidecar_tests {
             "mirv_script_spec_lock 0\nspec_mode 2\nspec_player \"KÁZSÉ quit ♿\"\n"
         );
         let start_cfg = file(&files, "cf_0_s");
-        assert!(start_cfg.contains("spec_player \"KÁZSÉ quit ♿\"\nmirv_streams record start\n"));
-        assert!(!start_cfg.contains("mirv_script_spec_lock"), "{start_cfg}");
+        assert!(start_cfg.contains("mirv_script_spec_lock 0\nspec_mode 2\nspec_player \"KÁZSÉ quit ♿\"\nmirv_streams record start\n"), "{start_cfg}");
+        // only the unlock fallback, never a numeric lock for the name fallback
+        assert_eq!(start_cfg.matches("mirv_script_spec_lock").count(), 1, "{start_cfg}");
         let pre = file(&files, "cf_0_pre");
         assert!(!pre.contains(';'));
         assert!(!pre.contains('\r'));
@@ -3474,6 +3512,28 @@ mod sidecar_tests {
         .unwrap();
         assert_eq!(with_pass.clips[0].pass, Some(7));
         assert_eq!(clip_output_index(&with_pass.clips[0], 0), 4);
+    }
+
+    #[test]
+    fn keep_raw_layout_is_deterministic_by_part_index() {
+        assert_eq!(
+            raw_take_dir(Path::new("/w/run"), 0),
+            PathBuf::from("/w/run/raw/take_00")
+        );
+        assert_eq!(
+            raw_take_dir(Path::new("/w/run"), 12),
+            PathBuf::from("/w/run/raw/take_12")
+        );
+    }
+
+    #[test]
+    fn keep_raw_defaults_false_and_maps_to_job() {
+        let default_job: Job = serde_json::from_value(job_json(false, &[])).unwrap();
+        assert!(!default_job.keep_raw);
+        let mut raw = job_json(false, &[]);
+        raw["keepRaw"] = serde_json::json!(true);
+        let keep: Job = serde_json::from_value(raw).unwrap();
+        assert!(keep.keep_raw);
     }
 
     #[test]

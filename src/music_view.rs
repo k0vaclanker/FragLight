@@ -142,7 +142,7 @@ fn ffmpeg(hlae: &str, on: impl Fn(Step) + Send + Sync + 'static) -> Result<PathB
             on(Step::Tool(a, b));
         }
     });
-    clipforge_core::rec::ffmpeg::ensure_ffmpeg(sink, hlae.to_string()).map(PathBuf::from).map_err(Fail::Other)
+    clipforge_core::rec::ffmpeg::resolve_ffmpeg(hlae.to_string()).map(PathBuf::from).map_err(Fail::Other)
 }
 
 fn step_text(s: &Step) -> String {

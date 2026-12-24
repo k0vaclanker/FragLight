@@ -12,6 +12,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::rec::asset_net;
 use crate::rec::ffmpeg;
 use crate::rec::hlae;
 use crate::rec::pov;
@@ -348,7 +349,7 @@ fn pinned_hlae_release<'a>(pins: &'a Pins, tag: &str) -> Option<&'a HlaePin> {
         })
 }
 
-fn evaluate_hlae_release(current: Option<String>, rel: &hlae::ReleaseInfo, pins: &Pins) -> AssetCheck {
+fn evaluate_hlae_release(current: Option<String>, rel: &asset_net::ReleaseInfo, pins: &Pins) -> AssetCheck {
     let pinned = pinned_hlae_release(pins, &rel.tag);
     let (sha256, size, verified_by) = if let Some(sha) = rel.sha256.clone() {
         (
@@ -393,7 +394,7 @@ fn evaluate_hlae_release(current: Option<String>, rel: &hlae::ReleaseInfo, pins:
 
 fn check_hlae(paths: &AssetPaths) -> AssetCheck {
     let current = hlae_status(paths).version;
-    let rel = match hlae::latest_release_info() {
+    let rel = match asset_net::latest_release_info() {
         Ok(r) => r,
         Err(e) => {
             return AssetCheck {
@@ -553,7 +554,7 @@ fn extract_archive(archive: &Path, dest: &Path, label: &str) -> Result<(), Strin
     let mut cmd = Command::new("tar");
     cmd.arg("-xf").arg(archive).arg("-C").arg(dest);
     no_window(&mut cmd);
-    if !cmd.status().map(|s| s.success()).unwrap_or(false) {
+    if !crate::rec::quiet_status(&mut cmd).map(|s| s.success()).unwrap_or(false) {
         return Err(format!("could not unpack {label} archive"));
     }
     Ok(())
@@ -705,7 +706,7 @@ fn download_with_progress(
         };
         on(AssetProgress::new(asset, "download", done, total));
     };
-    ffmpeg::download(url, dst, &on_dl)
+    asset_net::download(url, dst, &on_dl)
 }
 
 fn update_ffmpeg(
@@ -786,7 +787,7 @@ fn update_hlae(
     let managed = managed_paths(paths);
     let current = hlae_status(&managed);
     on(AssetProgress::new("hlae", "check", 0.0, 1.0));
-    let rel = hlae::latest_release_info().map_err(|e| {
+    let rel = asset_net::latest_release_info().map_err(|e| {
         on(AssetProgress::new("hlae", "error", 0.0, 0.0));
         format!("couldn't get the latest HLAE version: {e}")
     })?;
@@ -870,12 +871,63 @@ pub struct ManagedStatus {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AssetFailure {
+    pub asset: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AssetsUpdateResult {
     #[serde(flatten)]
     pub status: AssetsStatus,
     pub updated: Vec<String>,
     pub skipped: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<AssetFailure>,
     pub managed: ManagedStatus,
+}
+
+/// Runs both requested asset updates independently so a partial `"all"` failure still reports the
+/// asset(s) that succeeded and the error(s) of the one(s) that failed.
+fn run_updates(
+    want_hlae: bool,
+    want_ffmpeg: bool,
+    mut upd_hlae: impl FnMut() -> Result<bool, String>,
+    mut upd_ffmpeg: impl FnMut() -> Result<bool, String>,
+) -> Result<(Vec<String>, Vec<String>, Vec<AssetFailure>), String> {
+    let mut updated = Vec::new();
+    let mut skipped = Vec::new();
+    let mut failed = Vec::new();
+    if want_hlae {
+        match upd_hlae() {
+            Ok(true) => updated.push("hlae".to_string()),
+            Ok(false) => skipped.push("hlae".to_string()),
+            Err(error) => failed.push(AssetFailure {
+                asset: "hlae".to_string(),
+                error,
+            }),
+        }
+    }
+    if want_ffmpeg {
+        match upd_ffmpeg() {
+            Ok(true) => updated.push("ffmpeg".to_string()),
+            Ok(false) => skipped.push("ffmpeg".to_string()),
+            Err(error) => failed.push(AssetFailure {
+                asset: "ffmpeg".to_string(),
+                error,
+            }),
+        }
+    }
+    if updated.is_empty() && skipped.is_empty() && !failed.is_empty() {
+        let message = failed
+            .iter()
+            .map(|f| format!("{}: {}", f.asset, f.error))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(message);
+    }
+    Ok((updated, skipped, failed))
 }
 
 /// Explicit user-triggered update. Writes only into the managed root (`<assetsDir>/hlae`,
@@ -894,22 +946,12 @@ pub fn update(
     if !want_hlae && !want_ffmpeg {
         return Err(format!("unsupported asset: {asset}"));
     }
-    let mut updated = Vec::new();
-    let mut skipped = Vec::new();
-    if want_hlae {
-        if update_hlae(&paths, force, on)? {
-            updated.push("hlae".to_string());
-        } else {
-            skipped.push("hlae".to_string());
-        }
-    }
-    if want_ffmpeg {
-        if update_ffmpeg(&paths, force, on)? {
-            updated.push("ffmpeg".to_string());
-        } else {
-            skipped.push("ffmpeg".to_string());
-        }
-    }
+    let (updated, skipped, failed) = run_updates(
+        want_hlae,
+        want_ffmpeg,
+        || update_hlae(&paths, force, on),
+        || update_ffmpeg(&paths, force, on),
+    )?;
     let managed_paths = managed_paths(&paths);
     let managed_hlae = hlae_status(&managed_paths);
     let managed_ffmpeg = ffmpeg_status(&managed_paths);
@@ -917,6 +959,7 @@ pub fn update(
         status: status_for_paths(&paths),
         updated,
         skipped,
+        failed,
         managed: ManagedStatus {
             hlae_dir: managed_paths.managed_hlae_dir.to_string_lossy().into_owned(),
             hlae_path: managed_hlae.path,
@@ -943,6 +986,38 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn partial_all_update_reports_succeeded_and_failed_assets() {
+        let (updated, skipped, failed) = run_updates(
+            true,
+            true,
+            || Ok(true),
+            || Err("ffmpeg download failed".into()),
+        )
+        .expect("partial result");
+        assert_eq!(updated, vec!["hlae".to_string()]);
+        assert!(skipped.is_empty());
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].asset, "ffmpeg");
+        assert!(failed[0].error.contains("download failed"));
+
+        let (updated, skipped, failed) =
+            run_updates(true, true, || Ok(false), || Ok(true)).expect("both ok");
+        assert_eq!(updated, vec!["ffmpeg".to_string()]);
+        assert_eq!(skipped, vec!["hlae".to_string()]);
+        assert!(failed.is_empty());
+
+        // a single requested asset failing still returns the terminal error
+        let err = run_updates(true, false, || Err("hlae boom".into()), || Ok(true))
+            .err()
+            .expect("total failure");
+        assert!(err.contains("hlae: hlae boom"), "{err}");
+        let err = run_updates(true, true, || Err("h".into()), || Err("f".into()))
+            .err()
+            .expect("total failure");
+        assert!(err.contains("hlae: h") && err.contains("ffmpeg: f"), "{err}");
     }
 
     #[test]
@@ -1092,8 +1167,8 @@ mod tests {
         let _ = fs::remove_dir_all(&empty);
     }
 
-    fn release(tag: &str, sha: Option<&str>) -> hlae::ReleaseInfo {
-        hlae::ReleaseInfo {
+    fn release(tag: &str, sha: Option<&str>) -> asset_net::ReleaseInfo {
+        asset_net::ReleaseInfo {
             tag: tag.to_string(),
             url: format!(
                 "https://github.com/advancedfx/advancedfx/releases/download/{tag}/hlae_{}.zip",

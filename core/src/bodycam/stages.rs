@@ -158,7 +158,7 @@ pub(crate) fn blender(c: &Ctx) -> Result<(), String> {
     fs::create_dir_all(&c.tools).map_err(|e| e.to_string())?;
     let zip = c.tools.join("blender.zip");
     let on = |d: f64, t: f64| (c.progress)(d as u64, t as u64);
-    crate::rec::ffmpeg::download(BLENDER_URL, &zip, &on).map_err(|e| t!("couldn't download Blender: {e}", e))?;
+    crate::rec::asset_net::download(BLENDER_URL, &zip, &on).map_err(|e| t!("couldn't download Blender: {e}", e))?;
     c.stopped()?;
     let mut cmd = Command::new("tar");
     cmd.arg("-xf").arg(&zip).arg("-C").arg(&c.tools);
@@ -351,7 +351,7 @@ fn cc0_textures(c: &Ctx, total: u64) -> Result<PathBuf, String> {
             if !dst.exists() {
                 let tmp = tex.join(format!("{f}.part"));
                 let url = format!("https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/{set}/{f}");
-        crate::rec::ffmpeg::download(&url, &tmp, &|_, _| {}).map_err(|e| t!("couldn't download {f} from Poly Haven: {e}", f, e))?;
+        crate::rec::asset_net::download(&url, &tmp, &|_, _| {}).map_err(|e| t!("couldn't download {f} from Poly Haven: {e}", f, e))?;
                 fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
             }
             i += 1; (c.progress)(i, total);

@@ -465,7 +465,7 @@ impl App {
                             self.pf.levels.insert(id.clone(), None);
                         }
                         let (key, ids) = (self.settings.faceit_key.clone(), part.clone());
-                        tasks.push(Task::perform(blocking(move || clipforge_core::rec::render::faceit_levels(key, ids)), move |r| Msg::Pf(PMsg::Levels(part.clone(), r))));
+                        tasks.push(Task::perform(blocking(move || clipforge_core::faceit::faceit_levels(key, ids)), move |r| Msg::Pf(PMsg::Levels(part.clone(), r))));
                     }
                 }
                 return Task::batch(tasks);
