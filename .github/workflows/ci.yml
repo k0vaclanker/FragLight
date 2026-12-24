@@ -54,7 +54,7 @@ jobs:
       # imports and the app has Windows-only build/runtime dependencies, so it cannot
       # be compiled or tested on ubuntu-latest.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --no-deps -- -D warnings
       - name: Test
         run: cargo test --workspace
       - name: Build release sidecar
