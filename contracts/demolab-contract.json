@@ -1,0 +1,300 @@
+{
+  "schema": 1,
+  "contract": "demolab-fraglight-sidecar",
+  "engine": "fraglight-sidecar",
+  "version": "0.28.0",
+  "protocol": 1,
+  "features": [
+    "record",
+    "autoStart",
+    "pov-target",
+    "assets",
+    "effects.v2",
+    "camera.v2",
+    "hud.none"
+  ],
+  "methods": [
+    "hello",
+    "record.start",
+    "record.cancel",
+    "assets.status",
+    "assets.check",
+    "assets.update",
+    "shutdown"
+  ],
+  "events": [
+    "record.log",
+    "record.progress",
+    "record.warning",
+    "record.done",
+    "record.error",
+    "record.cancelled",
+    "assets.progress",
+    "assets.log"
+  ],
+  "effects": {
+    "keys": [
+      "slowmo",
+      "damage",
+      "xray",
+      "hud",
+      "keys",
+      "camVictim",
+      "replayMark",
+      "replayVoice",
+      "voiceTail",
+      "killFlash",
+      "flashColor",
+      "hsZoom",
+      "editFx",
+      "voice",
+      "fov",
+      "potato",
+      "motionBlur",
+      "viewmodelFov"
+    ],
+    "fields": {
+      "slowmo": {
+        "type": "boolean"
+      },
+      "damage": {
+        "type": "boolean"
+      },
+      "xray": {
+        "type": "boolean"
+      },
+      "hud": {
+        "type": "enum",
+        "values": [
+          "full",
+          "killfeed",
+          "match",
+          "game",
+          "none"
+        ]
+      },
+      "keys": {
+        "type": "boolean"
+      },
+      "camVictim": {
+        "type": "boolean"
+      },
+      "replayMark": {
+        "type": "boolean"
+      },
+      "replayVoice": {
+        "type": "boolean"
+      },
+      "voiceTail": {
+        "type": "boolean"
+      },
+      "killFlash": {
+        "type": "boolean"
+      },
+      "flashColor": {
+        "type": "enum",
+        "values": [
+          "pink",
+          "white",
+          "gold"
+        ]
+      },
+      "hsZoom": {
+        "type": "boolean"
+      },
+      "editFx": {
+        "type": "boolean"
+      },
+      "voice": {
+        "type": "enum",
+        "values": [
+          "none",
+          "all",
+          "team",
+          "enemy"
+        ]
+      },
+      "fov": {
+        "type": "number",
+        "min": 60,
+        "max": 120,
+        "integer": true
+      },
+      "potato": {
+        "type": "boolean"
+      },
+      "motionBlur": {
+        "type": "enum",
+        "values": [
+          "off",
+          "smooth",
+          "cinematic"
+        ]
+      },
+      "viewmodelFov": {
+        "type": "number",
+        "min": 54,
+        "max": 68,
+        "integer": true
+      }
+    }
+  },
+  "camera": {
+    "fields": {
+      "mode": {
+        "type": "enum",
+        "values": [
+          "orbit",
+          "pan",
+          "zoom",
+          "static",
+          "chase"
+        ]
+      },
+      "anchor": {
+        "type": "enum",
+        "values": [
+          "last-kill",
+          "victim-death",
+          "target-death",
+          "clip-end",
+          "round-end",
+          "respawn"
+        ]
+      },
+      "target": {
+        "type": "enum",
+        "values": [
+          "victim",
+          "killer",
+          "pov-player",
+          "world"
+        ]
+      },
+      "startDelaySec": {
+        "type": "number",
+        "min": 0,
+        "max": 1
+      },
+      "durationSec": {
+        "type": "number",
+        "min": 0.4,
+        "max": 3
+      },
+      "distance": {
+        "type": "number",
+        "min": 40,
+        "max": 250
+      },
+      "height": {
+        "type": "number",
+        "min": 0,
+        "max": 150
+      },
+      "orbitDeg": {
+        "type": "number",
+        "min": -180,
+        "max": 180
+      },
+      "yawOffsetDeg": {
+        "type": "number",
+        "min": -90,
+        "max": 90
+      },
+      "panDeg": {
+        "type": "number",
+        "min": 30,
+        "max": 180
+      },
+      "fovStart": {
+        "type": "number",
+        "min": 40,
+        "max": 110
+      },
+      "fovEnd": {
+        "type": "number",
+        "min": 40,
+        "max": 110
+      },
+      "easing": {
+        "type": "enum",
+        "values": [
+          "linear",
+          "ease-in",
+          "ease-out",
+          "ease-in-out"
+        ]
+      },
+      "speed": {
+        "type": "number",
+        "min": 0.25,
+        "max": 1
+      },
+      "pushIn": {
+        "type": "number",
+        "min": 0.7,
+        "max": 1
+      }
+    },
+    "modes": [
+      "orbit",
+      "pan",
+      "zoom",
+      "static",
+      "chase"
+    ],
+    "anchors": [
+      "last-kill",
+      "victim-death",
+      "target-death",
+      "clip-end",
+      "round-end",
+      "respawn"
+    ],
+    "targets": [
+      "victim",
+      "killer",
+      "pov-player",
+      "world"
+    ],
+    "easings": [
+      "linear",
+      "ease-in",
+      "ease-out",
+      "ease-in-out"
+    ],
+    "speed": {
+      "min": 0.25,
+      "max": 1,
+      "default": 0.4
+    },
+    "maxPhases": 3
+  },
+  "pov": {
+    "version": "hlae-v2.193.2-mirv_pov+clipforge-parts",
+    "file": "res/pov/AfxHookSource2.dll",
+    "sha256": "3f4bbbefcfb429608bf4fcaebd1e890a0ceb3833c202faf425078567db0f9a10",
+    "companionFiles": [
+      "LICENSE-HLAE.txt",
+      "README.md",
+      "clipforge-parts.patch"
+    ]
+  },
+  "hud": {
+    "source": "scripts/hud.cjs",
+    "sha256": "6061cf469fcd2e7353eb3d4fc87bf39ea3558f201f1d0b8e2f9ff97889c60fff",
+    "license": "MIT"
+  },
+  "assets": {
+    "pinsFile": "assets/PINS.json",
+    "schema": 2
+  },
+  "release": {
+    "assetName": "fraglight-engine-windows-x64.zip",
+    "archiveRoot": "fraglight-engine-windows-x64",
+    "binary": "fraglight-engine.exe",
+    "platforms": [
+      "win32-x64"
+    ]
+  }
+}

@@ -22,6 +22,21 @@ pure sidecar library tests. Clippy, full workspace tests, the release sidecar bu
 Windows stdio smoke test run on `windows-latest`. Linux remains the development/validation host
 for the pure sidecar tests and DemoLab's JS/fake-sidecar tests.
 
+## Exported DemoLab contract and release artifacts
+
+- `contracts/demolab-contract.json` is the machine-readable contract exported for DemoLab and other
+  consumers: sidecar protocol/engine/version, `hello.features`, method and event names, preset effect
+  and camera whitelists/enums/bounds, patched POV hook hash/layout and `scripts/hud.cjs` hash.
+- `node scripts/check-contracts.cjs` (plus `node --test scripts/contracts.test.cjs`) validates that
+  contract against the actual source constants, dispatch, README and engine-owned asset hashes. It runs
+  in FragLight CI and in DemoLab's cross-repo pinned-checkout job so contract drift fails in the owning
+  repo first.
+- Tagged `v*` releases build `fraglight-engine-windows-x64.zip` (binary, `LICENSE`, `pov/`,
+  `contracts/demolab-contract.json`, `assets/PINS.json`, `manifest.json`) plus `SHA256SUMS`,
+  `fraglight-release-pin.json` and a GitHub OIDC attestation bundle. `workflow_dispatch` is a
+  build-only dry run; pull requests/branches never publish. DemoLab pins the release tag/commit/asset
+  SHA-256 and still supports building from the pinned source commit.
+
 ## No hidden network / pinned assets
 
 The recording path (`record.start`, `record.cancel`, `shutdown`) **never** downloads, updates or

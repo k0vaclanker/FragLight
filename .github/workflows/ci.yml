@@ -44,6 +44,21 @@ jobs:
       - name: Test pure sidecar library modules
         run: cargo test --locked -p fraglight-engine --lib
 
+  contracts:
+    name: DemoLab contract (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.12.0'
+      - name: Validate exported DemoLab contract and asset hashes
+        run: |
+          node scripts/check-contracts.cjs
+          node --test scripts/contracts.test.cjs
+          node scripts/build-release-manifest.cjs --help >/dev/null
+
   helper-test:
     name: Helper scripts (Ubuntu, Node 22.12.0)
     runs-on: ubuntu-latest
